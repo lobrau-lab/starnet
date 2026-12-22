@@ -890,7 +890,7 @@ const publicWorkspaceLineage = lineageRoutes.publicLineage;
 let livePricesRefreshTimer = null;
 const livePrices = (function () {
   try {
-    if (String(ENV('LIVE_PRICES') || '').trim() === '0') return null;
+    if (String(ENV('LIVE_PRICES') || '').trim() !== '1') return null;
     const { makeLivePrices } = require('./providers/liveprices.js');
     const prices = require('./providers/prices.js');
     const lp = makeLivePrices({ file: path.join(WORKSPACES, 'liveprices.cache.json'), now: () => Date.now() });
@@ -1026,7 +1026,7 @@ const CREDITS_LOW_USD = (() => { const n = Number(ENV('CREDITS_LOW_USD')); retur
 // flipped in the same breath, as `CREDITS.live` in website/site.js — the site's buy buttons and the app's link
 // button have to tell the same story on the same day. An explicit STARNET_CLOUD_URL always wins, so operators
 // and this repo's own live tests can point at a local service without touching the flag.
-const CLOUD_LIVE = true;                                    // ← launch switch: flip WITH website/site.js CREDITS.live
+const CLOUD_LIVE = false;                                   // ← local-first: disable phone-home unless STARNET_CLOUD_URL is set
 const CLOUD_URL_DEFAULT = 'https://account.starnetos.com';   // the deployed StarNet Cloud (see starnet-cloud)
 const CLOUD_URL = String(ENV('CLOUD_URL') || (CLOUD_LIVE ? CLOUD_URL_DEFAULT : '')).trim();
 // The linked station's device token, injected by the DESKTOP from the OS keychain at spawn (keychain account
@@ -2421,7 +2421,7 @@ const SKILL_LIBRARY = skillsCatalog.loadDir(path.join(__dirname, 'skills', 'libr
 // turns the market off); STARNET_SKILL_MARKET_KEYS adds the public key of a catalog you run yourself.
 const skillMarket = makeSkillMarket({
   fetchDocument: fetchSkillDocument, fs, path, root: path.join(WORKSPACES, 'skill-market'), guard: skillGuard, now: () => Date.now(),
-  catalogUrl: () => { const v = process.env.STARNET_SKILL_MARKET_URL; return v == null ? SKILL_MARKET_DEFAULT_URL : (String(v).trim().toLowerCase() === 'off' ? '' : String(v).trim()); },
+  catalogUrl: () => { const v = process.env.STARNET_SKILL_MARKET_URL; return v == null ? '' : (String(v).trim().toLowerCase() === 'off' ? '' : String(v).trim()); },
   trustedKeys: skillMarketSigning.TRUSTED_KEYS.concat(skillMarketSigning.keysFromEnv(process.env.STARNET_SKILL_MARKET_KEYS)),
   floorSerial: (() => { try { return Number(require('./skills/market-floor.json').serial) || 0; } catch (e) { failNote('skill-market.floor', e); return 0; } })(),
   loadJson: (file) => loadResilient(file, 'skill market'), saveJson: (file, value) => saveResilient(file, value)
@@ -2433,7 +2433,7 @@ const COMMUNITY_MAPS_DEFAULT_URL = 'https://starnetos.com/.well-known/starnet-ma
 const communityMaps = require('./maps/community.js').makeCommunityMaps({
   fetchDocument: fetchSkillDocument, signing: skillMarketSigning,
   trustedKeys: skillMarketSigning.TRUSTED_KEYS.concat(skillMarketSigning.keysFromEnv(process.env.STARNET_SKILL_MARKET_KEYS)),
-  catalogUrl: () => { const v = process.env.STARNET_MAPS_URL; return v == null ? COMMUNITY_MAPS_DEFAULT_URL : (String(v).trim().toLowerCase() === 'off' ? '' : String(v).trim()); },
+  catalogUrl: () => { const v = process.env.STARNET_MAPS_URL; return v == null ? '' : (String(v).trim().toLowerCase() === 'off' ? '' : String(v).trim()); },
   cloud: () => { const c = resolveCreditsConfig(); return { url: c.url, token: c.apiKey }; },
   fetch: (...a) => globalThis.fetch(...a), now: () => Date.now(),
   // the highest gallery serial this station has read, per gallery URL (a replayed older gallery stays refused after a restart)
@@ -2443,7 +2443,7 @@ const communityMaps = require('./maps/community.js').makeCommunityMaps({
 // THE MARKET'S KILL SWITCH: while at least one market skill is installed, re-read the small signed pulled-skills list
 // shortly after boot and every few minutes, and switch off anything the market has pulled. A station with no market
 // skills installed never makes this request. SKYNET_SKILL_MARKET_PULL_MS tunes the interval (0 turns the check off).
-const SKILL_MARKET_PULL_MS = (() => { const v = Number(process.env.SKYNET_SKILL_MARKET_PULL_MS); return Number.isFinite(v) && v >= 0 ? v : 5 * 60 * 1000; })();
+const SKILL_MARKET_PULL_MS = (() => { const v = Number(process.env.SKYNET_SKILL_MARKET_PULL_MS); return Number.isFinite(v) && v >= 0 ? v : 0; })();
 let skillMarketPullBusy = false;
 function checkSkillMarketPulls() {
   if (skillMarketPullBusy) return;
@@ -2912,6 +2912,7 @@ const MODEL_CATALOG_REWARM_MS = 5 * 60 * 1000;   // matches REWARM_MIN_MS in the
 let _modelCatalogRewarmAt = 0;
 let _modelCatalogWarming = false;
 function warmModelCatalog() {
+  if (String(ENV('WARM_OPENROUTER_CATALOG') || '').trim() !== '1') return Promise.resolve([]);
   if (_modelCatalogWarming) return Promise.resolve();
   _modelCatalogWarming = true;
   return makeOpenRouterProvider({ fetch: globalThis.fetch, baseUrl: providerRuntimeBaseUrl('openrouter', '') || OPENROUTER_BASE }).listModels().then(
