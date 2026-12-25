@@ -173,8 +173,10 @@ const Chat = (() => {
     // frame, once the row's caller has finished dressing it (row() follows before its caller adds classes and content), and a
     // follower is put back on the newest line right behind it, in that frame (refollow).
     if (steady) steady.absorbSoon(refollow);
+    if (renderingHistory) { historyScrollOwed = true; return; }   // GH #194: a replay owes ONE follow, paid at its end (a scrollHeight read per row laid out the whole log per row)
     if (stick && log) log.scrollTop = log.scrollHeight; else if (log) showNewPill(true);   // content landed while unstuck → "new messages"
   }
+  function flushHistoryScroll() { if (!historyScrollOwed) return; historyScrollOwed = false; autoscroll(); }
   // the held room a new row took sat above it: on a short COMMS (a phone) the browser's scroll anchoring can move the view up for
   // it, one frame before the scroll handler pins it back. Only a follower is moved; a reader scrolled up stays where they are.
   // The row is often still easing in (the rating ask's margins run a .26 s transition) and, on a phone, the browser no longer
@@ -278,7 +280,7 @@ const Chat = (() => {
   function pinLoadedHistoryAfterLayout(seq) {
     const pin = () => {
       if (!log || historyPinPending !== seq) return;
-      log.scrollTop = log.scrollHeight;
+      if (typeof log.querySelector === 'function' && log.querySelector('.cmsg-empty')) log.scrollTop = 0; else log.scrollTop = log.scrollHeight;
       historyPinPending = 0;
       const live = Array.from(log.querySelectorAll('[data-live-ask]'));
       if (live.length) { heldCard = null; heldQueue.length = 0; stick = true; for (const c of live) revealCard(c); if (heldCard) return; }
@@ -1254,9 +1256,12 @@ const Chat = (() => {
         if(!ln.trim()){flushParagraph();i++;continue;}
         if(/^[ \t]*```/.test(ln)) {
           flushParagraph();
+          // ```visual = a picture the agent drew (comms-visual.js); every other fence stays a code block
+          const visual=/^[ \t]*```[ \t]*visual[ \t]*$/i.test(ln) && typeof CommsVisual!=='undefined';
           const code=[];i++;
           while(has(i,to) && !/^[ \t]*```/.test(at(i)))code.push(at(i++));
-          if(has(i,to))i++;parts.push(renderFence(code));continue;
+          const closed=has(i,to);
+          if(closed)i++;parts.push(visual?CommsVisual.fence(code,closed):renderFence(code));continue;
         }
         const h=/^(#{1,6})\s+(.*)$/.exec(ln);
         if(h){flushParagraph();parts.push('<span class="md-h" role="heading" aria-level="'+h[1].length+'">'+reportInline(h[2])+'</span>');i++;continue;}
@@ -1328,13 +1333,15 @@ const Chat = (() => {
     if (opts && opts.files) bodyEl.__fileRefs = opts.files;   // where this body's relative file links resolve (kept across re-renders)
     const prior = bodyEl.__mdLive; bodyEl.__mdLive = null;   // a streaming reply's previous frame (renderProseLive), kept only while it streams
     if (raw.indexOf('http') === -1 && !MD_MARKERS.test(raw)) { bodyEl.textContent = raw; return; }
-    if ((opts && opts.live) || prior) { renderProseLive(bodyEl, raw, prior, !!(opts && opts.live)); return; }
+    if ((opts && opts.live) || prior) { renderProseLive(bodyEl, raw, prior, !!(opts && opts.live)); if (!(opts && opts.live) && typeof CommsVisual !== 'undefined') CommsVisual.brief(bodyEl); return; }
     // a streaming reply re-renders every frame: carry an image that already loaded into the new markup instead of
     // rebuilding it (a rebuilt <img> collapses and re-grows each frame — flicker, and the log jumps under the reader)
     const shown = new Map();
     if (bodyEl.querySelectorAll) bodyEl.querySelectorAll('.md-img[data-ready]').forEach(n => { const k = n.getAttribute('data-md-path'); if (!shown.has(k)) shown.set(k, n); });
+    const drawn = typeof CommsVisual !== 'undefined' ? CommsVisual.keep(bodyEl) : null;   // a picture already drawn keeps its frame (comms-visual.js keep)
     bodyEl.innerHTML = renderMarkdown(raw);
     if (shown.size) bodyEl.querySelectorAll('.md-img:not([data-ready])').forEach(n => { const k = n.getAttribute('data-md-path'), old = shown.get(k); if (old) { n.replaceWith(old); shown.delete(k); } });
+    if (drawn) { CommsVisual.reuse(drawn, [bodyEl]); CommsVisual.hydrate(bodyEl); CommsVisual.brief(bodyEl); }   // a finished reply with a picture reads as a briefing
     hydrateFileRefs(bodyEl);
   }
   /* A LIVE REPLY'S FRAME (renderProse with opts.live — the streaming paragraph). The blocks renderMarkdown kept (live.kept) keep
@@ -1353,11 +1360,14 @@ const Chat = (() => {
     // an image that already loaded keeps its node when its block is drawn again (the full render's carry-over, above)
     const shown = new Map();
     for (const r of (ok ? gone : [bodyEl])) if (r.querySelectorAll) r.querySelectorAll('.md-img[data-ready]').forEach(n => { const k = n.getAttribute('data-md-path'); if (!shown.has(k)) shown.set(k, n); });
+    const drawn = typeof CommsVisual !== 'undefined' ? CommsVisual.keep(ok ? gone : [bodyEl]) : null;
     for (const n of gone) bodyEl.removeChild(n);
     const before = kids.length;
     bodyEl.insertAdjacentHTML('beforeend', md.parts.slice(from).join(''));
-    const added = Array.from(kids).slice(before);
+    let added = Array.from(kids).slice(before);
     if (shown.size) for (const r of added) if (r.querySelectorAll) r.querySelectorAll('.md-img:not([data-ready])').forEach(n => { const k = n.getAttribute('data-md-path'), old = shown.get(k); if (old) { n.replaceWith(old); shown.delete(k); } });
+    if (drawn && CommsVisual.reuse(drawn, added)) added = Array.from(kids).slice(before);   // a kept frame may BE a top-level block
+    if (drawn) for (const r of added) CommsVisual.hydrate(r);
     hydrateFileRefs(bodyEl, added);
     if (keep && added.length === md.parts.length - from) bodyEl.__mdLive = { md, nodes: (ok ? prior.nodes.slice(0, from) : []).concat(added) };
   }
@@ -1992,20 +2002,24 @@ const Chat = (() => {
     renderAttachStrip();
   }
 
-  // COMPOSER auto-grow: the message field is a <textarea>, so keep its rendered height matched to its
-  // content — one line at rest, growing with the message up to comms.css's max-height, then it scrolls.
-  // This is what lets the Commander SEE a whole long message being typed at any COMMS width (the old
-  // single-line <input> could only ever show a sliver). Called on every edit (typed, dictated, or
-  // programmatically filled) and after a send resets the box. Cheap: height:'auto' lets scrollHeight
-  // report the true wrapped content height before we pin it.
+  let _growRaf = 0, _growLen = 0, _growNl = 0, _growH = 0;
+  function _measureGrow() {
+    _growRaf = 0;
+    if (!input) return;
+    const val = input.value;
+    if (!val) { if (input.style.height) input.style.height = ''; _growLen = _growNl = _growH = 0; return; }
+    let nl = 0; for (let i = 0; i < val.length; i++) if (val.charCodeAt(i) === 10) nl++;
+    if (val.length < _growLen || nl < _growNl || !_growH) input.style.height = 'auto';
+    const sh = input.scrollHeight;
+    if (sh > 0 && sh !== _growH) { input.style.height = sh + 'px'; _growH = sh; }
+    _growLen = val.length; _growNl = nl;
+  }
   function autoGrowInput() {
     if (!input) return;
-    input.style.height = 'auto';
-    // An EMPTY box rests at the CSS one-line min-height. We must NOT pin it to scrollHeight when empty:
-    // a long placeholder wraps to 2 lines on a narrow panel, and its wrapped height would puff the
-    // resting box up. Only a real value grows the box.
-    if (input.value) input.style.height = input.scrollHeight + 'px';
-    updateCharCount();   // the char counter rides every value change (typed, recalled, recipe-filled, send-reset)
+    updateCharCount();
+    if (!input.value) { if (input.style.height) input.style.height = ''; _growLen = _growNl = _growH = 0; return; }
+    if (typeof requestAnimationFrame !== 'function') { _measureGrow(); return; }
+    if (!_growRaf) _growRaf = requestAnimationFrame(_measureGrow);
   }
   // COMPOSER CAP READOUT — the textarea maxlength is 100,000; a dim counter appears only as the message NEARS the
   // cap (so it never nags a normal message) and turns --warn at the very edge. Truthful: it reads the real length.
@@ -2132,9 +2146,9 @@ const Chat = (() => {
     if (continuityEvents.length > 64) continuityEvents.shift();
   }
   function continuityDiagnostics() { return continuityEvents.map(e => ({ ...e })); }
-  function loadServerHistory(ws, loadToken, timeoutMs) {
+  function loadServerHistory(ws, loadToken, timeoutMs, opts) {
     if (!ws || !ws.id) return Promise.resolve(false);
-    const read = { history: ws.history, ref: ws.historyRef || null, promise: null, timeoutMs: timeoutMs > 0 ? timeoutMs : 0, retryable: false, serverFailed: false };   // 0 = the open-time 8 s window; ref: the packed form this read starts from (a clear or an undo changes it)
+    const read = { history: ws.history, ref: ws.historyRef || null, promise: null, timeoutMs: timeoutMs > 0 ? timeoutMs : 0, retryable: false, serverFailed: false, keepView: !!(opts && opts.keepView) };   // 0 = the open-time 8 s window; ref: the packed form this read starts from (a clear or an undo changes it)
     historyLoads.set(ws, read);
     noteContinuity(ws, 'history-loading');
     read.promise = reconcileServerHistory(ws, loadToken, read);
@@ -2387,6 +2401,8 @@ const Chat = (() => {
     // the open conversation draws what its history now holds
     const paint = () => {
       if (!activeWs || activeWs.id !== ws.id || historyPinSeq !== loadToken || Channels.isBusy(ws.id)) return;
+      // #205 quiet refresh: hold the room BEFORE the rows go (the clamp rule)
+      const held = read.keepView && typeof holdReader === 'function' ? holdReader() : null;
       if (log) log.innerHTML = '';
       renderHistory(); replayChannel(); syncStatus(); maybeEmptyState();
       read.repaint = false;
@@ -2395,6 +2411,7 @@ const Chat = (() => {
       // An explicit reveal made before this repaint (NEEDS YOU Open, a search hit) keeps its place: the repaint rebuilt
       // every row, so find the same one again rather than leave the reader at the top of the conversation.
       if (revealKey && !stick && log) { const again = log.querySelector(revealKey); if (again) revealHistory(again); }
+      if (held) held.release();   // the reader is back where they were
       pinLoadedHistoryAfterLayout(loadToken);
     };
     noteContinuity(ws, reachable ? 'history-loaded' : 'history-unavailable');
@@ -2425,11 +2442,11 @@ const Chat = (() => {
         ? '⚠ output has not arrived yet — StarNet will retry automatically when this session opens'
         : '⚠ couldn\'t load the output yet — StarNet will retry automatically when this session opens'
     });
-    if (!readBack && JSON.stringify(next) === JSON.stringify(ws.history || [])) { if (setAside) noteSetAside(ws, loadToken, setAside); return reachable; }   // (rows read back are not on screen yet: they repaint even when the merge adds nothing)
-    ws.history = next;
-    read.repaint = true;
-    try { if (typeof App !== 'undefined' && App.persist) App.persist(); } catch (_) {}
-    paint();
+    const prevHist = ws.history || [];
+    if (!readBack && JSON.stringify(next) === JSON.stringify(prevHist)) { if (setAside) noteSetAside(ws, loadToken, setAside); return reachable; }
+    const appendOnly = !readBack && (typeof revealKey === 'undefined' || !revealKey) && !read.keepView && prevHist.length > 0 && next.length > prevHist.length && log && log.children && log.children.length > 0 && activeWs && activeWs.id === ws.id && typeof historyPinSeq !== 'undefined' && historyPinSeq === loadToken && typeof Channels !== 'undefined' && !Channels.isBusy(ws.id) && typeof renderHistory === 'function' && typeof syncStatus === 'function' && typeof pinLoadedHistoryAfterLayout === 'function' && JSON.stringify(next.slice(0, prevHist.length)) === JSON.stringify(prevHist);
+    ws.history = next; read.repaint = true; try { if (typeof App !== 'undefined' && App.persist) App.persist(); } catch (_) {}
+    if (appendOnly) { renderHistory(next.slice(prevHist.length)); syncStatus(); read.repaint = false; pinLoadedHistoryAfterLayout(loadToken); } else paint();
     if (setAside) noteSetAside(ws, loadToken, setAside);   // after the repaint
     return reachable;
   }
@@ -2470,7 +2487,7 @@ const Chat = (() => {
   function paintTitle() {
     const t = el('comms-title'); if (!t) return;
     if (typeof ProjectHome !== 'undefined' && ProjectHome.owns && ProjectHome.owns()) return;   // the project home names the panel while shown
-    if (document.body && document.body.classList.contains('hud-view-activity')) return;          // the HUD's ▮ ACTIVITY view owns it
+    if (document.documentElement && document.documentElement.classList.contains('hud-view-activity')) return;   // the HUD's ACTIVITY view owns it (the HUD's classes live on <html>)
     const ws = activeWs || (typeof Workstreams !== 'undefined' ? Workstreams.active() : null);
     const name = ws ? sessionTitleText(ws) : '';
     const painted = name ? (t.dataset.session === name && !!t.querySelector('.comms-session')) : t.textContent === 'COMMS';
@@ -2584,6 +2601,66 @@ const Chat = (() => {
     const again = () => sealMarked.add(ws);
     try { Promise.resolve(loadServerHistory(ws, -1)).then(ok => { if (!ok) again(); }, again); } catch (_) { again(); }   // (-1: no open session carries that pin, so nothing repaints)
     return true;
+  }
+  /* ANOTHER DEVICE'S REPLY LANDS WITHOUT MOVING YOU (#205: "you can't see the live chat replies on both the pc and the phone
+     simultaneously"). A run this page did not start (a phone's) ended in the conversation on screen: its reply is read in the way
+     an open reads it (the same transcript GET, merge and retraction proof), but as a QUIET refresh, never a reload:
+       · debounced (a burst of ends is one read), and only while this conversation is idle: no run of its own streaming or being
+         sent (Channels.isBusy is set before a send's first await), no open-time pin still settling, nothing live in the
+         transcript that a repaint would drop (an approval or question card, chips, a review deck, the awakening), and focus not
+         on anything inside the transcript. Otherwise it waits and looks again, for up to FOREIGN_WAIT_MS; past that the next
+         open merges it, as before;
+       · the reader stays put (holdReader): one at the newest line follows the new rows, one up in history keeps their line and
+         is shown the new-messages key. The room is held BEFORE the rows are cleared, so no layout read can clamp the view;
+       · the message box, its draft and the caret are never touched.
+     A conversation that is not on screen needs nothing: opening it merges the station's transcript. */
+  const FOREIGN_REFRESH_MS = 600, FOREIGN_RETRY_MS = 2000, FOREIGN_WAIT_MS = 10 * 60 * 1000;
+  const foreignRefresh = new Map();   // session id -> { timer, since }
+  function refreshFromStation(ws) {
+    if (!ws || !ws.id || ws.conversationMode === 'group') return false;   // (a group chat's history is the backend's own copy)
+    const was = foreignRefresh.get(ws.id);
+    if (was) clearTimeout(was.timer);
+    const entry = { timer: null, since: was ? was.since : Date.now() };
+    foreignRefresh.set(ws.id, entry);
+    entry.timer = setTimeout(() => foreignRefreshNow(ws, entry), FOREIGN_REFRESH_MS);
+    return true;
+  }
+  // why the open conversation cannot take a quiet repaint right now ('' = it can)
+  function foreignRefreshBlocked(ws) {
+    if (Channels.isBusy(ws.id)) return 'busy';
+    if (historyPinPending) return 'pinning';
+    if (interview || activeTurnin || activeChoiceRows.size || taskQuestionLive() || (log && log.querySelector('[data-live-ask]'))) return 'live';
+    const f = typeof document !== 'undefined' ? document.activeElement : null;
+    if (log && f && f !== log && log.contains(f)) return 'focus';
+    return '';
+  }
+  function foreignRefreshNow(ws, entry) {
+    if (foreignRefresh.get(ws.id) !== entry) return;
+    if (!isActiveWs(ws) || (typeof Workstreams !== 'undefined' && Workstreams.get(ws.id) !== ws)) { foreignRefresh.delete(ws.id); return; }   // left it: its open merges
+    if (foreignRefreshBlocked(ws)) {
+      if (Date.now() - entry.since > FOREIGN_WAIT_MS) { foreignRefresh.delete(ws.id); return; }
+      entry.timer = setTimeout(() => foreignRefreshNow(ws, entry), FOREIGN_RETRY_MS);
+      return;
+    }
+    foreignRefresh.delete(ws.id);
+    noteContinuity(ws, 'history-foreign-refresh');
+    try { Promise.resolve(loadServerHistory(ws, historyPinSeq, 0, { keepView: true })).catch(() => false); } catch (_) { /* a failed read changes nothing: the next open merges */ }
+  }
+  /* THE READER STAYS PUT through a repaint (the clamp rule: hold room BEFORE the shrink). Clearing the transcript makes it shorter, and
+     any layout read in that moment clamps the scroll offset; so the transcript's whole height is held as bottom padding first, the
+     rows are drawn again under it, and release() gives it back and puts the reader where they were. */
+  function holdReader() {
+    if (!log) return null;
+    const top = log.scrollTop, follow = stick, was = log.style.paddingBottom, height = log.scrollHeight;
+    log.style.paddingBottom = (height + log.clientHeight) + 'px';
+    if (typeof steady !== 'undefined' && steady) steady.drop();   // STEADY VIEW: the transcript is drawn again (as load does)
+    return { release() {
+      log.style.paddingBottom = was;
+      if (follow) { stick = true; log.scrollTop = log.scrollHeight; hideNewPill(); refollow(); return; }
+      stick = false;
+      log.scrollTop = top;
+      if (log.scrollHeight > height) showNewPill(true);   // new rows landed below: the key says so, the view does not move
+    } };
   }
   /* THE SEAL SWEEP'S READ (app.js drives it when the page is idle). Ask the station for the rows a batch of sessions hold inline without
      a seal (POST /api/transcript/rows: <= 1000 ids across <= 50 sessions) and keep what it returns as seals. It changes no conversation:
@@ -2858,7 +2935,7 @@ const Chat = (() => {
     if (isBusy()) ensureElapsedTimer(); else stopElapsedTimer();
     updateControls();   // Stop button visibility + queued pills follow the displayed stream too
   }
-  function clearEmptyState() { const e = log && log.querySelector('.cmsg-empty'); if (e) e.remove(); }
+  function clearEmptyState() { if (!log) return; const f = log.firstElementChild; if (f && f.classList && f.classList.contains('cmsg-empty')) { f.remove(); return; } if (f && f.classList && f.classList.contains('cmsg')) return; const e = log.querySelector('.cmsg-empty'); if (e) e.remove(); }
   function starterContext() {
     const agentId = (activeWs && activeWs.agentId) || 'agent', beliefs = {}, preferences = {};
     for (const dim of ['goals', 'pain', 'ambition', 'standing_orders', 'style', 'stack', 'people', 'schedule', 'identity']) {
@@ -2884,6 +2961,7 @@ const Chat = (() => {
     if (!log || !activeWs || activeWs.history.length || activeWs.historyRef || isBusy() || interview || (input && input.value.trim())) return;   // (a packed history is rows the page has not read back, not an empty one)
     const d = log.querySelector('.cmsg-empty');
     if (!d) { maybeEmptyState(); return; }
+    if (typeof QuestDirectorUI !== 'undefined' && QuestDirectorUI.mountBlankSessionCard) QuestDirectorUI.mountBlankSessionCard(d, { prefill, send, isBusy, clearEmptyState });
     const ctxNow = starterContext();
     const key = JSON.stringify([ctxNow, starterOptions()]);
     if (d.starterKey === key && !(d.retryAt && Date.now() >= d.retryAt) && Date.now() < d.expiresAt) return;
@@ -2999,12 +3077,12 @@ const Chat = (() => {
     line.textContent = 'What would you like to work on?';
     d.appendChild(line);
     const hint = document.createElement('div'); hint.className = 'cmsg-empty-hint';
-    d.appendChild(hint);
-    log.appendChild(d);
+    d.appendChild(hint); log.appendChild(d);
     const ctx = starterContext(), options = starterOptions(), result = StarterStore.peek(ctx, options);
     d.starterKey = JSON.stringify([ctx, options]); d.expiresAt = Date.now() + StarterStore.TTL;
     if (result.status === 'empty' || result.status === 'loading') requestStarterIdeas(d, hint, ctx, options);
     else renderStarterIdeas(d, hint, result, ctx);
+    if (typeof QuestDirectorUI !== 'undefined' && QuestDirectorUI.mountBlankSessionCard) QuestDirectorUI.mountBlankSessionCard(d, { prefill, send, isBusy, clearEmptyState });
   }
 
   /* THE ONE STEP A HAND-SUMMONED AGENT LEAVES TO THE COMMANDER (2026-08-03).
@@ -3050,7 +3128,7 @@ const Chat = (() => {
   // ▶/◀ lines, deliverables, consent, turn-in) inserts ABOVE the pinned reply while one is live — so the work
   // log stacks above and the message the agent is actually saying stays at the bottom, never scrolled away.
   let insertingDelivery = false;
-  let renderingHistory = false;   // true only during renderHistory: mark rows .no-anim so a full replay doesn't fire up to 120 entrance animations at once
+  let renderingHistory = false, historyScrollOwed = false;   // renderingHistory: true only during renderHistory: mark rows .no-anim so a full replay doesn't fire up to 120 entrance animations at once
   /* TRANSCRIPT DOM CAP (2026-08-26 lag fix). HISTORY_CAP bounds only the WIRE payload — the
      rendered #chat-log grew unpruned all session, and every autoscroll() reads scrollHeight
      (a forced layout of the whole transcript), so a long session got monotonically slower.
@@ -3602,6 +3680,7 @@ const Chat = (() => {
     }
     const pairs = argPairs(raw);
     for (const k of ARG_KEYS) { const v = pairs.get(k); if (v) return brief(v); }
+    if (pairs.has('action')) return brief(pairs.get('action') + (pairs.get('key') ? ' ' + pairs.get('key') : ''));
     if (pairs.size === 1) { const v = pairs.values().next().value; if (v) return brief(v); }
     return brief(raw);                                   // unrecognised shape → exactly the old behaviour
   }
@@ -4163,8 +4242,8 @@ const Chat = (() => {
     // Copy the authoritative absolute path, not the model-facing relative workspace path.
     d.appendChild(copyPathButton(agentId, path));
     // Reveal the exact artifact so a custom output path selects the right file instead of opening the
-    // default AppData workspace root.
-    if (a.kind !== 'message') d.appendChild(folderButton(agentId, path));
+    // default AppData workspace root (desktop only; in a browser folderButton also copies the path).
+    if (a.kind !== 'message' && tauriCore()) d.appendChild(folderButton(agentId, path));
     return d;
   }
   const RECAP_MAX_ROWS = 12;   // a monster run lists the first dozen + a "+N more" note (the RUNS panel has the rest)
@@ -4172,15 +4251,19 @@ const Chat = (() => {
     const r = row('agent'); r.d.classList.add('tool'); r.d.classList.add('recap');
     const oc = typeof RunOutcome !== 'undefined' ? RunOutcome.ofRow(entry) : null;
     const done = oc ? oc.ok : entry.reason === 'done';   // the recorded outcome (typed-outcomes): a cut-short run is not a clean recap
+    const isShot = a => !!(a && a.kind === 'image' && /(?:^|[\\/])(?:shots?[\\/])?shot-[0-9a-f]{6,}\.png$/i.test(String(a.path || '')));
+    const realArts = arts.filter(a => !isShot(a)), shotArts = realArts.length ? arts.filter(isShot) : [], primary = realArts.length ? realArts : arts;
     const head = document.createElement('div'); head.className = 'recap-line recap-head';
     // a 'done' row that did not SUCCEED is worded by its outcome ("◈ ended: the reply was cut short"), never "◈ ended: done"
-    head.textContent = (done ? '◈ delivered' : '◈ ended: ' + (oc && entry.reason === 'done' ? RunOutcome.line(oc) : entry.reason)) + (entry.title ? ' — ' + brief(entry.title) : '');
+    const fileNote = done && realArts.length ? (' · ' + realArts.length + (realArts.length === 1 ? ' file' : ' files')) : (entry.title ? ' — ' + brief(entry.title) : '');
+    head.textContent = (done ? '◈ delivered' : '◈ ended: ' + (oc && entry.reason === 'done' ? RunOutcome.line(oc) : entry.reason)) + fileNote;
     r.body.appendChild(head);
-    for (const a of arts.slice(0, RECAP_MAX_ROWS)) r.body.appendChild(recapArtifactLine(a, agentId, runId));
-    if (arts.length > RECAP_MAX_ROWS) {
-      const more = document.createElement('div'); more.className = 'recap-line';
-      more.textContent = '… +' + (arts.length - RECAP_MAX_ROWS) + ' more';
-      r.body.appendChild(more);
+    for (const a of primary.slice(0, RECAP_MAX_ROWS)) r.body.appendChild(recapArtifactLine(a, agentId, runId));
+    if (primary.length > RECAP_MAX_ROWS) { const more = document.createElement('div'); more.className = 'recap-line'; more.textContent = '… +' + (primary.length - RECAP_MAX_ROWS) + ' more'; r.body.appendChild(more); }
+    if (shotArts.length) {
+      const det = document.createElement('details'); det.className = 'recap-shots';
+      const sum = document.createElement('summary'); sum.className = 'recap-shots-sum'; sum.textContent = shotArts.length + (shotArts.length === 1 ? ' verification capture' : ' verification captures');
+      det.appendChild(sum); for (const a of shotArts.slice(0, RECAP_MAX_ROWS)) det.appendChild(recapArtifactLine(a, agentId, runId)); r.body.appendChild(det);
     }
     const foot = document.createElement('div'); foot.className = 'recap-line recap-foot';
     // SAY IT ONCE (10-19): the RUN COMPLETE footer right above already tells this run's honest time and its model (its
@@ -5715,7 +5798,7 @@ const Chat = (() => {
     };
     run.onclick = () => {
       run.disabled = true; later.disabled = true;
-      run.textContent = '⌛ the job is riding the line…';   // honest: the POST is genuinely open until the line delivers
+      run.textContent = '◇ the job is riding the line…';   // honest: the POST is genuinely open until the line delivers
       note.textContent = '';
       Harness.api.post('/api/routing/sample', job ? Object.assign({}, job.text ? { text: job.text } : {}, job.line ? { line: job.line } : {}) : {}).then(res => {
         if (!res.ok) return fail(String((res.j && res.j.error) || ('the station refused (http ' + res.status + ')')), !!(res.j && res.j.stopped === true));   // the server's reason, VERBATIM
@@ -6117,8 +6200,8 @@ const Chat = (() => {
           chips.appendChild(cp);
           const core = tauriCore();   // desktop shell only — a real Explorer/Finder reveal exists there
           if (core && core.invoke) {
-            const rv = document.createElement('button'); rv.className = 'consent-btn'; rv.textContent = '📂 open folder';
-            rv.onclick = () => { Promise.resolve(core.invoke('starnet_reveal_path', { path: destPath })).catch(err => { if (/declined at the host/i.test(String(err || ''))) return; rv.textContent = 'could not open'; setTimeout(() => { rv.textContent = '📂 open folder'; }, 1600); }); };
+            const rv = document.createElement('button'); rv.className = 'consent-btn'; rv.textContent = 'open folder';
+            rv.onclick = () => { Promise.resolve(core.invoke('starnet_reveal_path', { path: destPath })).catch(err => { if (/declined at the host/i.test(String(err || ''))) return; rv.textContent = 'could not open'; setTimeout(() => { rv.textContent = 'open folder'; }, 1600); }); };
             chips.appendChild(rv);
           }
           // UNDO KEEP (EL-11 #8) — reverse the copy-out: delete exactly the files Implement wrote to destPath and
@@ -6464,6 +6547,7 @@ const Chat = (() => {
       // the saves not yet shown for the run render (unshownReceipts) — a later save is never swallowed.
       setTimeout(() => { receiptFetching.delete(runId); routeProposalBatch(runId, agentId, false); }, 350);
     });
+    if (typeof LearningReceipts !== 'undefined' && LearningReceipts.wireRecall) LearningReceipts.wireRecall({ getActiveWs: () => activeWs, makeRow: () => row('agent'), autoscroll, agentName: id => (typeof App !== 'undefined' && App.agentName && App.agentName(id)) || name, notify: (m, t) => { if (typeof StationUI !== 'undefined' && StationUI.notify) StationUI.notify(m, t); } });
   }
 
   // fetch the run's batch and route it: SAVED items (saved:true) render passive receipts; PENDING items (the
@@ -6515,21 +6599,21 @@ const Chat = (() => {
   // and carry no input to compete with, so unlike the confirm deck they don't gate behind turninBlocked().
   function renderReceipts(batch) {
     if (!batch || !batch.proposals || !batch.proposals.length) return;
+    const routine = (typeof LearningReceipts !== 'undefined' && LearningReceipts.consumeLearned) ? LearningReceipts.consumeLearned(batch, { makeRow: () => row('agent'), autoscroll, agentName: (typeof App !== 'undefined' && App.agentName && App.agentName(batch.agentId)) || name, notify: (m, t) => { if (typeof StationUI !== 'undefined' && StationUI.notify) StationUI.notify(m, t); } }) : batch.proposals;
+    if (!routine.length) return;
     const head = row('agent'); head.d.classList.add('tool'); head.d.classList.add('turnin'); head.d.classList.add('receipts');
     // ONE header owns the "remembered" claim; each line below is just the memory itself (repeating
     // "◈ remembered:" per line + a bordered box per line is what made the post-run feed read as stacked popups).
     // (2026-10-02, Andrew: "remembered should just show up collapsed") — a toggle header; the list opens on click.
-    const cap = document.createElement('button'); cap.type = 'button'; cap.className = 'receipt-head';
-    cap.setAttribute('aria-expanded', 'false');
+    const cap = document.createElement('button'); cap.type = 'button'; cap.className = 'receipt-head'; cap.setAttribute('aria-expanded', 'false');
     // the count is what is STILL remembered: a forgotten line leaves it (QA 2026-10-02 — "remembered · 3" stood after a forget)
     let forgotten = 0;
-    const capText = () => { const kept = batch.proposals.length - forgotten; cap.textContent = 'remembered · ' + kept + (forgotten ? ' (' + forgotten + ' forgotten)' : ''); };
+    const capText = () => { const kept = routine.length - forgotten; cap.textContent = 'remembered · ' + kept + (forgotten ? ' (' + forgotten + ' forgotten)' : ''); };
     capText();
     const list = document.createElement('div'); list.className = 'receipt-items'; list.hidden = true;
     cap.onclick = () => { const open = list.hidden; list.hidden = !open; cap.setAttribute('aria-expanded', String(open)); head.d.classList.toggle('open', open); };
-    head.body.appendChild(cap);
-    head.body.appendChild(list);
-    for (const prop of batch.proposals) {
+    head.body.appendChild(cap); head.body.appendChild(list);
+    for (const prop of routine) {
       const item = document.createElement('div'); item.className = 'receipt-item';
       const kind = document.createElement('span'); kind.className = 'turnin-kind'; kind.textContent = KIND_TAG[prop.kind] || 'NOTE';
       const text = document.createElement('span'); text.className = 'receipt-text'; text.textContent = prop.content;
@@ -8003,25 +8087,17 @@ const Chat = (() => {
       try {
         if (!p || !p.bgId || !log) return;
         const code = (typeof p.exitCode === 'number') ? p.exitCode : null;
-        const killed = !!p.killed;
+        if (p.killed || code === 0) return;   // normal cleanup / intentional stop — stay quiet
         const nm = (typeof App !== 'undefined' && App.agentName) ? (App.agentName(p.agentId || 'agent') || '') : '';
-        // terse, honest: WHO (if known) · WHAT · the proven exit code / killed state
-        const verb = killed ? 'was stopped' : (code === 0 ? 'exited cleanly' : 'exited');
-        const codeStr = killed ? '' : (code == null ? '' : ' (code ' + code + ')');
-        const who = nm ? nm + '’s ' : '';
-        const line = who + 'background process ' + String(p.bgId) + ' ' + verb + codeStr;
+        // terse, honest: WHO (if known) · WHAT · the proven exit code (no raw bg UUID noise)
+        const line = (nm ? nm + '’s ' : '') + 'background process exited' + (code == null ? '' : ' (code ' + code + ')');
         // render as a station system line (broadcast register) — dim, centered, hairline; NOT a card.
-        const d = document.createElement('div');
-        d.className = 'cmsg broadcast' + (killed || code === 0 ? '' : ' broadcast-warn');
-        d.setAttribute('role', 'status');
+        const d = document.createElement('div'); d.className = 'cmsg broadcast broadcast-warn'; d.setAttribute('role', 'status');
         const span = document.createElement('span'); span.className = 'bc-line';
         const pre = document.createElement('span'); pre.className = 'bc-glyph'; pre.textContent = '▸ ';
-        span.appendChild(pre);
-        span.appendChild(document.createTextNode(line));
-        d.appendChild(span);
+        span.appendChild(pre); span.appendChild(document.createTextNode(line)); d.appendChild(span);
         if (typeof clearEmptyState === 'function') clearEmptyState();
-        log.appendChild(d);
-        autoscroll();
+        log.appendChild(d); autoscroll();
       } catch (_) {}
     });
   }
@@ -8888,7 +8964,7 @@ const Chat = (() => {
       lastReal = m;
     }
     flushDeliverablesBefore(null);   // files newer than the last stored turn (or from turns without a stamp)
-    } finally { renderingHistory = false; }   // future LIVE rows animate again
+    } finally { renderingHistory = false; }   flushHistoryScroll();   // future LIVE rows animate again; the replay's rows owed one follow, paid now
     // STRANDED-USER LAW: a reload/switch onto a stream whose LAST turn failed (error:true) must not leave the
     // Commander with a dead thread and no way out — load() wiped the live recovery chips. Re-offer a plain retry
     // (offerRetry's context-aware verdict isn't stored per-turn, so the safe universal recovery is a re-run).
@@ -8970,31 +9046,26 @@ const Chat = (() => {
   // runRoot (optional) = the project root this reply's run was sent with (null = none, as for every work-line stage);
   // omitted = the session's current root for the session's own reply (a scripted line, or a run this page did not start).
   function streamingAgent(whoName, whoAgentId, runRoot) {
-    let seg = null, caret = null, raw = '';   // seg: the currently-open agent row; raw: its accumulated prose (so URLs can be linkified as they complete)
+    let seg = null, raw = '';   // seg: the currently-open agent row; raw: its accumulated prose (so URLs can be linkified as they complete)
     // one resolver per reply: every paragraph of it came from the same run
     const files = turnFileRefs({ agentId: whoAgentId || undefined,
       projectRoot: runRoot !== undefined ? runRoot : whoAgentId ? undefined : ((activeWs && activeWs.projectRoot) || null) });
-    /* PER-FRAME RENDER COALESCING (2026-08-26 lag fix). Once a paragraph contains any markdown
-       marker or URL, renderProse re-parses and rebuilds the WHOLE accumulated paragraph — doing
-       that on every streamed token is O(n²) per answer and is a real "COMMS gets slower the
-       longer it streams" degradation. raw still accumulates per token (state stays truthful);
-       the DOM render + autoscroll fire at most once per animation frame. Everything that needs
-       the DOM current RIGHT NOW (closeSeg's empty-stub check, error, cleanTaskIntent, a hidden
-       tab where rAF never fires) goes through flushProse() synchronously. */
-    let renderQueued = false;
-    // a still-open paragraph renders its LIVE text (Fork.liveText: no choice marker — complete or still being typed — ever
-    // shows raw); a paragraph that is closing renders its final text (complete markers removed, every prose line kept).
+    // Per-frame render coalescing (throttled when hidden; synchronous flush on close/error).
+    let renderQueued = false, hiddenFlushTimer = 0;
     function shownProse(final) {
       if (typeof Fork === 'undefined') return raw;
       return final ? (Fork.stripMarkers ? Fork.stripMarkers(raw) : raw) : (Fork.liveText ? Fork.liveText(raw) : raw);
     }
-    let lastShown = null;   // the text the open paragraph last rendered (a close re-renders only when its final text differs)
-    // a still-open paragraph redraws only its open end (renderProseLive); the closing render frees that state
-    function flushProse(final) { renderQueued = false; if (seg) { lastShown = shownProse(final); renderProse(seg.body, lastShown, { files, live: !final }); } }
+    let lastShown = null;
+    function flushProse(final) { renderQueued = false; if (hiddenFlushTimer) { clearTimeout(hiddenFlushTimer); hiddenFlushTimer = 0; } if (seg) { lastShown = shownProse(final); renderProse(seg.body, lastShown, { files, live: !final }); } }
     function queueProse() {
       if (renderQueued) return;
-      if (typeof requestAnimationFrame !== 'function' || (typeof document !== 'undefined' && document.hidden)) { flushProse(); autoscroll(); return; }
+      if (typeof requestAnimationFrame !== 'function') { flushProse(); autoscroll(); return; }
       renderQueued = true;
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (!hiddenFlushTimer) hiddenFlushTimer = setTimeout(() => { hiddenFlushTimer = 0; if (!renderQueued || held) return; flushProse(); autoscroll(); }, 250);
+        return;
+      }
       requestAnimationFrame(() => { if (!renderQueued || held) return; flushProse(); autoscroll(); });
     }
     /* A POINTER DOWN ON THE LIVE REPLY HOLDS ITS RE-RENDER (QA 2026-10-02). Every frame rebuilt the paragraph, replacing the
@@ -9016,13 +9087,12 @@ const Chat = (() => {
       endToolRail();   // a fresh prose paragraph opening below a rail closes it, so the next tool call starts a NEW rail under this prose (keeps chronological "said → did → said → did")
       seg = row('agent', { stamp: true, who: whoName || null }); raw = ''; lastShown = null;
       if (seg.body && seg.body.addEventListener) seg.body.addEventListener('pointerdown', holdWhilePressed);
-      caret = document.createElement('span'); caret.className = 'caret'; caret.textContent = '▮';
-      seg.d.appendChild(caret);   // caret is a sibling of .body, so re-rendering .body's content never disturbs it
+      seg.d.classList.add('streaming');   // THE LIVE CARET: CSS draws it at the end of the body's last line (comms.css); a caret span under the body sat on a line of its own (12-03)
     }
     function closeSeg() {   // drop the caret, discard an empty stub, and arm the next token to start fresh
       if (seg && (renderQueued || shownProse(true) !== lastShown)) flushProse(true);   // pending tokens land — and a line the live render held back shows — before the empty-stub check reads textContent
       if (seg && seg.body) seg.body.__mdLive = null;   // a closed paragraph never redraws: free its live parse
-      if (caret) { caret.remove(); caret = null; }
+      if (seg) seg.d.classList.remove('streaming');
       if (seg && !seg.body.textContent.trim()) seg.d.remove();
       seg = null; raw = '';
     }
@@ -9034,7 +9104,8 @@ const Chat = (() => {
       steerRow(text, true);
       autoscroll();
     }
-    function plain(t) { if (!t) return; if (!seg) open(); raw += t; queueProse(); }
+    // a paragraph opens on its first VISIBLE text: a whitespace-only first token opened an empty row with a lone caret above WORKING (12-03)
+    function plain(t) { if (!t || (!seg && !t.trim())) return; if (!seg) open(); raw += t; queueProse(); }
     return {
       append(t) {
         if (!t) return;
@@ -9067,7 +9138,7 @@ const Chat = (() => {
           sub.title = String(rawDetail).trim();
           seg.d.appendChild(sub);
         }
-        if (caret) { caret.remove(); caret = null; } seg = null; raw = '';
+        seg.d.classList.remove('streaming'); seg = null; raw = '';
       }
     };
   }
@@ -10116,7 +10187,7 @@ const Chat = (() => {
     // (calls in flight took what was left) — never "hit" a cap it did not reach (d3a76db3)
     if (scope === 'run' && projected === true) {
       if (atBalance === true) return (cap ? 'stopped before it would spend more than the ' + cap + 'left on your StarNet balance' : 'stopped before it would spend more than what is left on your StarNet balance') + ' — add credits under SETTINGS → AI & MODELS to keep going';
-      return 'stopped before it would pass the ' + cap + 'per-run spend cap — raise it in SETTINGS › SPENDING LIMITS';
+      return 'stopped before it would pass the ' + cap + 'per-run spend cap — raise it in SETTINGS › USAGE';
     }
     // atBalance (agent.run.end budgetCapIsBalance, additive): admission clamped this StarNet run's ceiling to the
     // reported balance, so the run spent the wallet, not a cap the user chose — raising PER RUN would do nothing.
@@ -10128,25 +10199,25 @@ const Chat = (() => {
       : 'hit a spend cap';
     // A per-RUN stop says "raise", never "remove": a StarNet-credit run with PER RUN at 0 still stops at the
     // managed default (issue #53), so "remove it" would be an instruction that does nothing there.
-    // the caps live in SETTINGS › SPENDING LIMITS (MISSION CONTROL is only a room label; there is no BUDGET tab)
-    return what + (scope === 'run' ? ' — raise it' : ' — raise or remove it') + ' in SETTINGS › SPENDING LIMITS';
+    // the caps live in SETTINGS › USAGE (MISSION CONTROL is only a room label; there is no BUDGET tab)
+    return what + (scope === 'run' ? ' — raise it' : ' — raise or remove it') + ' in SETTINGS › USAGE';
   }
-  // the budget stop's door: open SETTINGS straight on the SPENDING LIMITS section (the same openTerm(key, section)
+  // the budget stop's door: open SETTINGS straight on the USAGE section (the same openTerm(key, section)
   // mechanism friendlyerror's doors use), with retry alongside for after the user has raised the cap. A stop at the
   // StarNet balance gets the top-up door instead — Friendly's 'store' door, the one managed_credit already opens.
   function offerBudgetDoor(atBalance) {
     const topUp = (atBalance === true && typeof Friendly !== 'undefined' && Friendly.actionButton) ? Friendly.actionButton({ action: 'store' }) : null;
     choices([
-      topUp ? { label: topUp.label, value: 'store' } : { label: '$ OPEN SPENDING LIMITS', value: 'budget' },
+      topUp ? { label: topUp.label, value: 'store' } : { label: '$ OPEN USAGE', value: 'budget' },
       { label: '↻ Try again', value: 'retry', quiet: true }
     ], it => {
       if (it && it.value === 'retry') { retryLast(); return; }
       if (topUp) { topUp.run(); return; }
-      try { if (typeof StationUI !== 'undefined' && StationUI.openTerm) StationUI.openTerm('settings', 'budget'); } catch (_) {}
+      try { if (typeof StationUI !== 'undefined' && StationUI.openTerm) StationUI.openTerm('settings', 'budget'); if (typeof EasyPanel !== 'undefined') setTimeout(() => EasyPanel.reveal(document.getElementById('bg-perRun')), 0); } catch (_) {}   // the limits are a card inside USAGE: land with it open
     });
   }
   // the unpriced-model token ceiling's door: a DIFFERENT (priced) model — the model dock, the same ▸ PICK A MODEL door
-  // friendlyerror owns — never SPENDING LIMITS, where no setting governs this ceiling. Retry rides alongside.
+  // friendlyerror owns — never USAGE, where no setting governs this ceiling. Retry rides alongside.
   function offerUnpricedDoor() {
     const pick = (typeof Friendly !== 'undefined' && Friendly.actionButton) ? Friendly.actionButton({ action: 'settings', kind: 'model_not_found' }) : null;
     if (!pick) { offerTryAgain(); return; }
@@ -10577,7 +10648,10 @@ const Chat = (() => {
     const src = activeWs;
     const title = String(args || '').trim() || (Workstreams.titleOf(src) + ' branch');
     const ws = Workstreams.create(title, { agentId: src.agentId || 'agent', kind: src.kind === 'task' ? 'task' : 'chat' });   // a branch inherits the SOURCE stream's kind
-    ws.history = (src.history || []).map(m => Object.assign({}, m));
+    // a copied row keeps naming the stream it was written in: a row with a rowId but no streamId would read as one of the BRANCH's own
+    // rows, so the open would ask the station to vouch for it there, the station could not (503 TRANSCRIPT_UNVOUCHED), and every send
+    // would be held (test/branch-stream-stamp.test.js). A row that names its stream already is copied untouched.
+    ws.history = (src.history || []).map(m => (m && typeof m === 'object' && !m.streamId) ? Object.assign({}, m, { streamId: src.id }) : Object.assign({}, m));
     ws.lane = 'todo';
     load(ws); refreshWorkflowViews();
     localLine('Branched from ' + streamLabel(src) + '.');
@@ -12148,7 +12222,7 @@ const Chat = (() => {
           if (stoppedBy) presenceStoppedBy = stoppedBy;
           // GOAL LOOP: a stopped step is not judgeable — the loop pauses and SAYS why (judgeGoalTurn), never stalls silently
           goalStall = stopLine || ('the step stopped (' + endReason + ')');
-          // a budget stop's honest door is SETTINGS › SPENDING LIMITS (the top-up door when the ceiling was the StarNet
+          // a budget stop's honest door is SETTINGS › USAGE (the top-up door when the ceiling was the StarNet
           // balance), not a doomed retry (the same cap fires again immediately); every other stop keeps the plain retry chip.
           // The UNPRICED-model token ceiling is not a $ cap at all: its door is a different model (raising $ does nothing).
           if (isActiveWs(ws) && !(endReason === 'cancelled' && runPressedEstop)) { if (endReason === 'budget' && unpriced) offerUnpricedDoor(); else if (endReason === 'budget' && !subscription) offerBudgetDoor(budgetCapIsBalance); else offerTryAgain(); }
@@ -12254,6 +12328,7 @@ const Chat = (() => {
         if (thisRunId) {
           const honestMs = (typeof Channels !== 'undefined' && Channels.elapsedOf) ? Channels.elapsedOf(ws.id, Date.now()) : 0;
           renderRunRecap(ws, thisRunId, honestMs > 0 ? honestMs : (Date.now() - wiPlacedTs));
+          if (typeof QuestPayoff !== 'undefined' && QuestPayoff.scheduleAfterRun && chipOc === 'succeeded' && !cutShort && !taskQuestion && !postconditionUnmet) QuestPayoff.scheduleAfterRun({ runId: thisRunId, ok: true, toolsOk: runToolsOk, delivered: runDeliv, title: ws.title, text: replyText, questId: ws.questId || (opts && opts.questId) || '', agentId: ws.agentId || 'agent' });
         }
       }
     } catch (e) {
@@ -12651,7 +12726,7 @@ const Chat = (() => {
 
   // the store asks for a conversation's packed rows through the same reader (Workstreams.sourceIdsOf: a purge must see every run a session holds)
   if (typeof Workstreams !== 'undefined' && Workstreams.setHydrator) Workstreams.setHydrator(ws => hydrateHistory(ws, { windowMs: 20000 }));
-  return { init, load, paintTitle, deliverTurns, forgetSession, send, consentInspect, appendConsentDetails, revealHistory, revealAsk, copyText, continuityDiagnostics, refreshStarters, sendOrQueue, continueConnectorTask, stopActive, status, localLine, broadcast, renderProse, toolRailOf, openFile, answerConsent, consentPhrase: actionPhrase, reconcileBackgroundAsks, setSystem, getHistory, hydrateHistory, sealRows, sealSoon, contextRef, abort, isBusy, beatBusy: skillBeatBusy, beginInterview, endInterview, echoUser, prefill, rememberSent: recordSent, autoGrowInput, choices, clearChoices, retireDeskPrompt, typeLine, nudge, clearNudge, offerCuriosity, offerFork, planGoalPath, briefingReceipt, isComposerEngaged, canFocusSession, runMeta, runDidWork, awayDigest, awayReview, awayRate, sampleCard, workshopReturn, refreshIdBar: renderIdBar, refreshGroupControls: updateControls, refreshAgentIdentity, setRosterStatus, askBudgetSpent, spendAsk, clockLabel: fmtClock, breakLabel: fmtBreak, workspaceFileRefs, imageBlobUrl, readableUrl, isCommandAsk,
+  return { init, load, paintTitle, deliverTurns, forgetSession, send, consentInspect, appendConsentDetails, revealHistory, revealAsk, copyText, continuityDiagnostics, refreshStarters, sendOrQueue, continueConnectorTask, stopActive, status, localLine, broadcast, renderProse, toolRailOf, openFile, answerConsent, consentPhrase: actionPhrase, reconcileBackgroundAsks, setSystem, getHistory, hydrateHistory, sealRows, sealSoon, refreshFromStation, contextRef, abort, isBusy, beatBusy: skillBeatBusy, beginInterview, endInterview, echoUser, prefill, rememberSent: recordSent, autoGrowInput, choices, clearChoices, retireDeskPrompt, typeLine, nudge, clearNudge, offerCuriosity, offerFork, planGoalPath, briefingReceipt, isComposerEngaged, canFocusSession, runMeta, runDidWork, awayDigest, awayReview, awayRate, sampleCard, workshopReturn, refreshIdBar: renderIdBar, refreshGroupControls: updateControls, refreshAgentIdentity, setRosterStatus, askBudgetSpent, spendAsk, clockLabel: fmtClock, breakLabel: fmtBreak, workspaceFileRefs, imageBlobUrl, readableUrl, isCommandAsk,
     // the COMMS '▤ saved' row's folder / copy-path keys and their path resolver, shared with MY WORK › DELIVERABLES' FILES rows (org pass 10-14, P24)
     folderButton, copyPathButton, fullSavedPath: absoluteArtifactPath };
 })();

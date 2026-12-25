@@ -71,8 +71,8 @@
     // with the routines lane. wire() runs after mountConsole has appended every pane to `body`, so all
     // the querySelector wiring below resolves exactly as it always did.
     const sections = [
-      { id: 'loops', label: 'ACTIVE LOOPS', glyph: '∞', desc: 'Work that repeats toward a goal. Check its progress, review each result, or pause it here.', build: frag(secActive) },
-      { id: 'loops-start', label: 'START A LOOP', glyph: '✦', desc: 'Choose a kind of loop and your goal, then review its stopping condition and daily budget.', build: frag(secStart) }
+      { id: 'loops', label: 'ACTIVE LOOPS', glyph: '∞', desc: 'One job that repeats until its goal is reached.', build: frag(secActive) },
+      { id: 'loops-start', label: 'START A LOOP', glyph: '✦', desc: 'Pick a kind of loop, say the goal, and set when it stops.', build: frag(secStart) }
     ];
     function wire() {
     const listEl = body.querySelector('#lp-list'), gateEl = body.querySelector('#lp-gate');
@@ -360,8 +360,8 @@
         }
         else {
           listEl.innerHTML = '<div class="empty-state"><span class="es-glyph">∞</span>' +
-            '<b>NO LOOPS YET</b><span>A loop keeps working at one objective and stops for your verdict. Choose a kind of loop to define its goal and stopping condition.</span>' +
-            '<button class="es-cta" id="lp-empty-cta" type="button">✦ START A LOOP</button></div>';
+            '<b>NO GOAL LOOPS YET</b><span>A loop keeps working on one goal and stops for you to check it.</span>' +
+            '<button class="es-cta" id="lp-empty-cta" type="button">+ NEW GOAL LOOP</button></div>';
           const cta = listEl.querySelector('#lp-empty-cta');
           if (cta) cta.addEventListener('click', () => {
             sfx('click');
@@ -515,7 +515,7 @@
       const projectRow = t.needsProject
         ? '<label class="mc-lbl">Which project? <span style="color:var(--bad)">*</span>' +
           '<div class="lp-dir"><input id="lp-dir" class="key-input" placeholder="the folder this loop works in" value="' + esc(pickedDir) + '" autocomplete="off">' +
-          '<button class="bb xs" id="lp-pick" type="button">📁 PICK</button></div></label>'
+          '<button class="bb xs" id="lp-pick" type="button">PICK</button></div></label>'
         : '';
       /* THE CHECK COMMAND IS NO LONGER A QUESTION when we can answer it ourselves. Typing a shell command is
          the most technical thing this form ever asked for, and /api/loops/detect already reads the project's
@@ -804,6 +804,7 @@
     }
   }
   async function watch() {
+    if (typeof PollGate !== 'undefined' && PollGate.away && PollGate.away()) return;
     let j;
     try {
       const r = await fetch('/api/loops', { headers: { 'X-StarNet-Token': window.__STARNET_API_TOKEN__ || '' } });
@@ -821,7 +822,7 @@
       }
     }
     applyReview(loops);
-    saveSeen(seen);
+    if (fresh.length) saveSeen(seen);
     // announce at most one line per sweep — N new candidates at once is one event to a human, not N.
     if (fresh.length && typeof StationUI !== 'undefined' && StationUI.h && StationUI.h.notify) {
       const f = fresh[0];
@@ -830,6 +831,6 @@
         : '∞ ' + fresh.length + ' loop results are waiting on your review', 'good', undefined, { kind: 'needs', key: 'loops-review', go: { term: 'loops' } });
     }
   }
-  // first sweep after boot settles, then a slow heartbeat — this is a notifier, not a live view.
+  // first sweep after boot settles, then a slow heartbeat (watch() gates itself via PollGate.away()).
   setTimeout(() => { watch(); setInterval(watch, 25000); }, 6000);
 })();

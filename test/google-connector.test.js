@@ -103,10 +103,25 @@ const catalog = require('../sidecar/mcp/catalog.js');
       for (const id of Object.keys(G.SERVICES)) assert.equal(G.connectorDeferred(cfgOf(id)), false, id + ' opens in an early-access build');
       assert.equal(G.connectorDeferred({ id: 'gmail', url: 'https://gmailmcp.googleapis.com/mcp/v1', transport: 'http' }), true, 'legacy endpoints stay deferred even in early access');
       // SIGN-IN HELD: the restricted tier is one Google blocks outright, so its NEW sign-in is held — by tier, one rule
-      for (const id of Object.keys(G.SERVICES)) assert.equal(G.signInHeld(cfgOf(id)), G.SERVICES[id].tier === 'restricted', id + ': held exactly when restricted');
-      assert.equal(G.connectorDeferred(cfgOf('gmail')), false, 'holding the sign-in never defers a saved Gmail connection');
+      // USER CAP REACHED (source default, console reading 2026-11-30): Google blocks every NEW account on the sensitive
+      // tier too, so every service's new sign-in is held; only an installation with a saved connection signs in again
+      assert.equal(G.USER_CAP_REACHED, true, 'source ships the cap as reached until Google approves the sensitive tier');
+      for (const id of Object.keys(G.SERVICES)) {
+        assert.equal(G.signInHeld(cfgOf(id)), true, id + ': a new sign-in is held past the user cap');
+        assert.equal(G.signInHeld(cfgOf(id), { saved: true }), G.SERVICES[id].tier === 'restricted', id + ': a saved connection signs in again unless Google blocks the tier outright');
+        assert.equal(G.connectorDeferred(cfgOf(id)), false, id + ': holding the sign-in never defers a saved connection');
+      }
+      G.USER_CAP_REACHED = false;
+      try { for (const id of Object.keys(G.SERVICES)) assert.equal(G.signInHeld(cfgOf(id)), G.SERVICES[id].tier === 'restricted', id + ': under the cap, held exactly when restricted'); }
+      finally { G.USER_CAP_REACHED = true; }
       assert.deepEqual(G.heldUse(cfgOf('gmail')), { id: 'gmail-app-password', name: 'Gmail (app password)' });
+      assert.deepEqual(G.heldUse(cfgOf('gmail-send')), { id: 'gmail-app-password', name: 'Gmail (app password)' });
       assert.deepEqual(G.heldUse(cfgOf('google-drive')), { id: 'google-files', name: 'Selected Google files' });
+      assert.deepEqual(G.heldUse(cfgOf('google-docs')), { id: 'google-files', name: 'Selected Google files' });
+      assert.deepEqual(G.heldUse(cfgOf('google-sheets')), { id: 'google-files', name: 'Selected Google files' });
+      assert.equal(G.heldUse(cfgOf('google-calendar')), null, 'Calendar has no other route: its held line names none');
+      assert.equal(G.heldMessage(cfgOf('google-docs')), 'Google blocks StarNet’s Google Docs sign-in until StarNet passes Google’s review. Meanwhile you can try Selected Google files instead.');
+      assert.equal(G.heldMessage(cfgOf('google-calendar')), 'Google blocks StarNet’s Google Calendar sign-in until StarNet passes Google’s review.');
       // it points to the alternative and never says it works: the card existing proves nothing about the account (GitHub #148)
       assert.equal(G.heldMessage(cfgOf('gmail')), 'Google blocks StarNet’s Gmail sign-in until StarNet passes Google’s review. Meanwhile you can try Gmail (app password) instead.');
       assert.equal(G.heldMessage(cfgOf('google-drive')), 'Google blocks StarNet’s Google Drive sign-in until StarNet passes Google’s review. Meanwhile you can try Selected Google files instead.');
@@ -157,6 +172,21 @@ const catalog = require('../sidecar/mcp/catalog.js');
   const ui = fs.readFileSync(path.join(__dirname, '../frontend/app/windows/connectors.js'), 'utf8');
   assert.ok(!/data-cc-oclient|enroll in the preview|placeholder="client secret"/.test(ui));
   assert.ok(ui.includes('SIGN IN WITH GOOGLE'));
+  {
+    // A Google sign-in that times out on an early-access card names the hard block Google sometimes shows instead of
+    // Advanced ("This app is blocked", 11-30), and the connection to use, only when that card can sign in here.
+    const start = ui.indexOf('function ccTimeoutText(');
+    assert.ok(start > 0 && /out\.textContent = ccTimeoutText\(e, ccEntry\('google-files'\)\);/.test(ui), 'the sign-in timeout line comes from ccTimeoutText');
+    const open = ui.indexOf('{', start); let depth = 0, end = open;
+    for (; end < ui.length; end++) { if (ui[end] === '{') depth++; else if (ui[end] === '}' && --depth === 0) break; }
+    const timeoutText = require('node:vm').runInNewContext('(' + ui.slice(start, end + 1) + ')');
+    const files = { id: 'google-files', name: 'Selected Google files', signInAvailable: true };
+    assert.equal(timeoutText({ id: 'google-docs', earlyAccess: true }, files),
+      'Sign-in timed out. Sign in again, then return to your task. If Google said the app is blocked, there is no way through yet — use Selected Google files instead.');
+    assert.equal(timeoutText({ id: 'google-sheets', earlyAccess: true }, Object.assign({}, files, { signInAvailable: false })),
+      'Sign-in timed out. Sign in again, then return to your task. If Google said the app is blocked, there is no way through yet.', 'never points at a card this build cannot connect');
+    assert.equal(timeoutText({ id: 'notion' }, files), 'Sign-in timed out. Sign in again, then return to your task.', 'a non-Google sign-in keeps its line');
+  }
   const train = fs.readFileSync(path.join(__dirname, '../.github/workflows/release-train.yml'), 'utf8');
   assert.ok(train.includes('run: node scripts/stage-google-client.mjs\n'));
   assert.ok(!train.includes('stage-google-client.mjs --optional'));

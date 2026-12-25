@@ -35,7 +35,7 @@ const FILES_URL = 'https://www.googleapis.com/drive/v3#selected-files';
    send-only Gmail never wait on the Gmail/Drive assessment. Keyed by the exact local-adapter endpoint
    (transport.google.js ENDPOINTS) — an old hosted-MCP URL or a manual alias matches no service and stays
    deferred whatever is released. Flip a service to true ONLY after Google approves its tier AND signed-
-   installer acceptance for that service has passed (docs/GOOGLE_VERIFICATION_PACKET.md). */
+   installer acceptance for that service has passed (docs/archive/2026-09/GOOGLE_VERIFICATION_PACKET.md). */
 const SERVICES = Object.freeze({
   gmail: { name: 'Gmail', tier: 'restricted', url: 'https://gmail.googleapis.com/gmail/v1/users/me' },
   'gmail-send': { name: 'Gmail (send only)', tier: 'sensitive', url: 'https://gmail.googleapis.com/gmail/v1/users/me#send-only' },
@@ -66,12 +66,32 @@ const EARLY_ACCESS = true;
    service released through RELEASED are never held. */
 const HELD_USE = Object.freeze({
   gmail: { id: 'gmail-app-password', name: 'Gmail (app password)' },
-  'google-drive': { id: 'google-files', name: 'Selected Google files' }
+  'gmail-send': { id: 'gmail-app-password', name: 'Gmail (app password)' },
+  'google-drive': { id: 'google-files', name: 'Selected Google files' },
+  'google-docs': { id: 'google-files', name: 'Selected Google files' },
+  'google-sheets': { id: 'google-files', name: 'Selected Google files' }
 });
-function signInHeld(cfg) {
+/* USER CAP REACHED. Google lets an unverified app be granted its sensitive or restricted scopes by 100 accounts over
+   the project's LIFETIME, and never resets the count. The Cloud console read "100 users / 100 user cap" on 2026-11-30.
+   Past the cap every NEW account gets "This app is blocked" with no Advanced on the SENSITIVE tier too (Google Docs
+   report, v0.15.0 Windows), so early access can no longer sign anyone new in and those sign-ins are held as well.
+   An account that already granted is inside the cap and keeps working: an installation that holds a saved connection
+   may sign in again (opts.saved). drive.file (Selected Google files) is not a sensitive scope and is not capped.
+   Set this to false ONLY when Google approves the sensitive tier; then release those services through RELEASED. */
+const USER_CAP_REACHED = true;
+function signInHeld(cfg, opts) {
   if (api.RELEASE_DEFERRED === false || !isGoogleConnector(cfg)) return false;
   const svc = serviceOf(cfg);
-  return !!svc && SERVICES[svc].tier === 'restricted' && api.RELEASED[svc] !== true;
+  if (!svc || api.RELEASED[svc] === true) return false;
+  if (SERVICES[svc].tier === 'restricted') return true;
+  return api.USER_CAP_REACHED === true && !(opts && opts.saved);
+}
+// This installation already holds a connection for exactly this Google service (an oauth connector is only ever
+// saved by a completed sign-in), so its Google account is one Google's user cap already counts. Past the cap only
+// such a card still carries the early-access lines: every new sign-in is held and never shows them.
+function connectionSaved(e, configs) {
+  const id = e && (e.catalogId || e.id), url = String((e && e.url) || '');
+  return !!id && (configs || []).some(c => c && c.id === id && String(c.url || '') === url);
 }
 function heldUse(cfg) { return HELD_USE[serviceOf(cfg)] || null; }
 // useWorks: the caller's verdict on the alternative in THIS build (Selected Google files needs encrypted storage) —
@@ -126,4 +146,4 @@ function deferredMessage(cfg) {
 
 const api = module.exports = { desktopClient, loadDesktopClient, UNAVAILABLE, RELEASE_DEFERRED, SELECTED_FILES_ENABLED, FILE_SCOPE, FILES_URL,
   isSelectedFiles, fileScopeOnly, DEFERRED, isWorkspaceUrl, SERVICES, RELEASED, serviceOf, isGoogleConnector, connectorDeferred, deferredMessage,
-  EARLY_ACCESS, loadEarlyAccess, signInHeld, heldUse, heldMessage };
+  EARLY_ACCESS, loadEarlyAccess, USER_CAP_REACHED, signInHeld, connectionSaved, heldUse, heldMessage };

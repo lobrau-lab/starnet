@@ -77,9 +77,10 @@ function makeSlashActions(deps) {
     const status = oc === 'stopped' ? 'stopped' : j.lastStatus;
     const ended = oc && oc !== 'stopped' && oc !== 'failed' ? RunOutcome.line({ outcome: oc, failureCode: j.lastFailureCode || '' }) : '';
     // lane T6: the verdict is RunOutcome.fireLook's, the one the card, the agent's routines tool and the phone's row read: a fire the unattended hold
-    // refused, and one whose work line stopped mid-way (lastStatus stays 'ok' by the line law), are said so — never "last ok"
+    // refused, and one whose work line stopped mid-way (lastStatus stays 'ok' by the line law), are said so — never "last ok". A problem says
+    // its own word (fl.word): 'line stopped', or 'not all allowed' for a fire that finished but was not allowed some of its actions
     const fl = RunOutcome.fireLook(j);
-    const flagged = fl.tone === 'held' ? '; last held (' + fl.why.slice(0, 80) + ')' : fl.tone === 'problem' ? '; last line stopped (' + fl.why.slice(0, 80) + ')' : '';
+    const flagged = fl.tone === 'held' ? '; last held (' + fl.why.slice(0, 80) + ')' : fl.tone === 'problem' ? '; last ' + fl.word + ' (' + fl.why.slice(0, 80) + ')' : '';
     const last = flagged ? flagged : status === 'stopped' ? '; last run stopped before it finished'
       : ended ? (oc === 'asked' ? '; last run ' + ended : '; last run did not finish (' + ended + ')')
       : status ? ('; last ' + status + (j.lastError ? ' (' + String(j.lastError).slice(0, 60) + ')' : '')) : '';
@@ -387,7 +388,7 @@ function makeSlashActions(deps) {
     if (Number(caps.perRun) > 0) capBits.push('per run ' + usd(caps.perRun));
     if (Number(caps.perDay) > 0) capBits.push('per day ' + usd(caps.perDay));
     if (Number(caps.global) > 0) capBits.push('total ' + usd(caps.global));
-    lines.push(capBits.length ? ('Caps: ' + capBits.join(' · ') + '.') : 'No spend caps are set — SETTINGS › SPENDING LIMITS.');
+    lines.push(capBits.length ? ('Caps: ' + capBits.join(' · ') + '.') : 'No spend caps are set — SETTINGS › USAGE.');
     // runs counted above whose dollars nobody can prove: an unpriced model's (no published rate) and a subscription's
     const unpriced = Number(s.unpricedRuns) || 0, unmetered = Number(s.unmeteredRuns) || 0;
     const plural = n => n + ' run' + (n === 1 ? '' : 's');

@@ -1,6 +1,6 @@
 [package]
 name = "skynet-desktop"
-version = "0.15.5"
+version = "0.16.0"
 description = "StarNet native desktop shell for the gamified AI-agent harness"
 authors = ["StarNet"]
 edition = "2021"
@@ -58,3 +58,7 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# Decompressing embedded frontend assets runs on the Windows STA UI thread: keep the binary small while compiling brotli for speed.
+[profile.release.package.brotli]
+opt-level = 3

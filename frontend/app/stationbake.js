@@ -184,6 +184,7 @@ const StationBake = (() => {
   let crownRects = [];
   let cornerFaceRects = [];
   let doorOcclusion = [];   // solid entrance surfaces, kept for the entity depth pass
+  let faceRuns = new Map(); // a tall north face that stands over another room's floor, one record per run (see occludeFloorBehind)
   const crown = (b, x, y, w, h, color) => {
     b.fillStyle = color; b.fillRect(x, y, w, h);
     if (w > 0 && h > 0) crownRects.push([x, y, w, h]);
@@ -1042,7 +1043,7 @@ const StationBake = (() => {
   // FALLBACK ONLY — projected geometry always carries matOf, so this map is not what you see in
   // game. WorldModel.ROOM_KINDS[kind].mat is the authority; keep the two in step.
   const MAT_BY_KIND = { hab: 'spine', corridor: 'spine', bridge: 'panel', lab: 'tile', factory: 'tread', storage: 'tread', quarters: 'soft' };
-  const MAT_PITCH = { alloy: [4, 3], plate: [2, 2], panel: [4, 1], tile: [2, 2], tread: [2, 2], soft: [3, 2], grate: [1, 1], hex: [1, 1], plank: [5, 1], turf: [1, 1], spine: [4, 3], diamond: [1, 1], resin: [4, 4], ceramic: [3, 3], cargo: [3, 2], runner: [2, 2], treadway: [3, 2], meshway: [3, 3], basalt: [3, 2], parquet: [3, 3], rubber: [2, 2], slotted: [3, 2], terrazzo: [4, 4], octile: [2, 2], flightdeck: [2, 2], lunar: [4, 2], maggrid: [2, 2], habitat: [2, 2] };
+  const MAT_PITCH = { alloy: [4, 3], plate: [2, 2], panel: [4, 1], tile: [2, 2], tread: [2, 2], soft: [3, 2], grate: [1, 1], hex: [1, 1], plank: [5, 1], turf: [1, 1], spine: [4, 3], diamond: [1, 1], resin: [4, 4], ceramic: [3, 3], cargo: [3, 2], runner: [2, 2], treadway: [3, 2], meshway: [3, 3], basalt: [3, 2], parquet: [3, 3], rubber: [2, 2], slotted: [3, 2], terrazzo: [4, 4], octile: [2, 2], flightdeck: [2, 2], lunar: [4, 2], maggrid: [2, 2], habitat: [2, 2], checker: [1, 1] };
   const MAT_NO_WEAR = { tile: 1, grate: 1, turf: 1, ceramic: 1, resin: 1 };   // gloss, open mesh, growth, and a poured or glazed floor take no boot scuffs   // gloss, open mesh and growth don't take boot scuffs
   // the room's deck material — the model's per-room choice when it has one, else the kind default
   // (a station built before the material axis existed has none, and bakes exactly as it always did).
@@ -1691,7 +1692,7 @@ const StationBake = (() => {
   // Finish belongs to the material, not to the room. Keep it inside the tile and
   // anchored to world coordinates so refit swatches and chunked decks agree.
   function paintDeck(b, mat, base, x, y, X, Y, z, n, fd) {
-    if (nextSurfaces() || (typeof WorldSurface !== 'undefined' && ['basalt', 'parquet', 'rubber', 'slotted', 'terrazzo', 'octile', 'flightdeck', 'lunar', 'maggrid', 'habitat'].includes(mat))) {
+    if (nextSurfaces() || (typeof WorldSurface !== 'undefined' && ['basalt', 'parquet', 'rubber', 'slotted', 'terrazzo', 'octile', 'flightdeck', 'lunar', 'maggrid', 'habitat', 'checker'].includes(mat))) {
       const origin = G && G.origin || { tx: 0, ty: 0 };
       WorldSurface.paintFloorTile(b, mat, base, X, Y, T, x + origin.tx, y + origin.ty, { detail: fd });
       return;
@@ -2138,6 +2139,43 @@ const StationBake = (() => {
     // horizontal one, no light reaches — it is the darkest line in the room, and it is what tells
     // the eye "the floor stops here".
     b.fillStyle = shade(pal.base, -0.62); b.fillRect(X, Y + inFace, T, 1);
+    occludeFloorBehind(e, X, Y, up, capH);
+  }
+  /* A TALL FACE STANDS IN FRONT OF WHAT IS BEHIND IT (2026-11-22, Andrew with a frame: "chairs go through the walls, vending
+     machine through the walls underneath it"). The face was written to rise "over void/hull only, never over walkable
+     floor", which held while it rose 22px: two tiles. At 30px plus its crown it reaches 34px, so a room standing one or
+     two tiles north of another has its last rows under that room's back wall, and everything standing on them was drawn
+     after the bake: a vending machine, a desk's chair, a body walking by, straight through the wall. The face keeps its
+     height. Where it covers floor it is handed to the entity depth pass as the doorways are, so what stands behind it is
+     behind it. One record per run of tiles, so a wall costs the frame one draw. */
+  function cornerOver(X, Y, xLo, xHi, yLo) {
+    const key = 'c' + X + ',' + Y;
+    if (faceRuns.has(key)) return faceRuns.get(key);
+    let behind = false;
+    for (let ty = Math.floor(yLo / T); ty < Math.round(Y / T) && !behind; ty++) for (let tx = Math.floor(xLo / T); tx <= Math.floor((xHi - 1) / T) && !behind; tx++)
+      behind = tx >= 0 && ty >= 0 && tx < G.COLS && ty < G.ROWS && G.zoneGrid[G.idx(tx, ty)] != null;
+    const occ = behind ? { x: Math.floor(xLo), y: Math.floor(yLo), w: Math.ceil(xHi) - Math.floor(xLo), h: Y - Math.floor(yLo), sortY: Y + 0.5, rects: [], wall: true } : null;
+    if (occ) doorOcclusion.push(occ);
+    faceRuns.set(key, occ);
+    return occ;
+  }
+  function occludeFloorBehind(e, X, Y, up, capH) {
+    const at = (x, y) => x < 0 || y < 0 || x >= G.COLS || y >= G.ROWS ? null : G.zoneGrid[G.idx(x, y)];
+    const top = Y - up - capH;
+    let behind = false;
+    for (let ty = Math.floor(top / T); ty < e.y && !behind; ty++) behind = at(e.x, ty) != null;
+    if (!behind) return;
+    const key = Y + ":" + top, runs = faceRuns.get(key) || [];
+    if (!runs.length) faceRuns.set(key, runs);
+    let run = runs.find(r => r.x + r.w === X) || null;
+    const after = runs.find(r => r.x === X + T) || null;
+    if (run) run.w += T;
+    else if (after) { run = after; run.x = X; run.w += T; }
+    else { run = { x: X, y: top, w: T, h: Y - top, sortY: Y + 0.5, rects: [[X, top, T, Y - top]], wall: true }; runs.push(run); doorOcclusion.push(run); }
+    // a tile that closes the gap between two runs joins them
+    const next = run !== after ? runs.find(r => r !== run && r.x === run.x + run.w) : null;
+    if (next) { run.w += next.w; runs.splice(runs.indexOf(next), 1); doorOcclusion.splice(doorOcclusion.indexOf(next), 1); }
+    run.rects[0] = [run.x, run.y, run.w, run.h];
   }
 
   /* ---------- WALL RECIPES — one per material, each painting ONE tile's interior face ----------
@@ -3550,6 +3588,9 @@ const StationBake = (() => {
           // Record the face AFTER clipping to the silhouette and nearer walls.
           // A raised corner is an interior wall, even above the floor footprint.
           if (interior) cornerFaceRects.push([cx0, y0, cx1 - cx0, yEnd - y0]);
+          // ...and where this corner rises over another room's floor it stands in front of what is there, as the straight
+          // face beside it does (occludeFloorBehind)
+          if (outY < 0 && y0 < Y) { const occ = cornerOver(X, Y, xLo, xHi, yLo); if (occ) occ.rects.push([cx0, y0, cx1 - cx0, Math.min(yEnd, Y) - y0]); }
           // the ring's crown tones join the straights' in the ambient cut — a corner that stayed
           // under full ambient beside a lifted straight would be the same inversion, just localised.
           if (c === pal.cap || c === lit) crownRects.push([cx0, y0, cx1 - cx0, yEnd - y0]);
@@ -4678,7 +4719,7 @@ const StationBake = (() => {
   // Surfaces which may receive interior illumination. Hull skirts and crowns
   // deliberately have no coverage. Use the same pixel corner cuts as the art.
   function interiorReceiver() {
-    const cv = canvas(CW, CH), b = translatedContext(cv);
+    const cv = readbackCanvas(CW, CH), b = translatedContext(cv);
     b.fillStyle = '#fff';
     for (const r of G.allRects) b.fillRect(r.x1*T, r.y1*T, (r.x2-r.x1+1)*T, (r.y2-r.y1+1)*T);
     for (const [x, y, kind] of G.chamfers) {
@@ -4701,11 +4742,8 @@ const StationBake = (() => {
 
   function buildLightMap() {
     const lightCv = canvas(CW, CH);
+    if (typeof WorldLight !== 'undefined' && typeof WorldLight.enabled === 'function' && WorldLight.enabled()) { const flickers = []; for (let i = 0; i < lampPos.length; i += 2) flickers.push(lampPos[i]); return { lightCv, interiorCv: interiorReceiver(), flickers, lamps: lampPos.slice() }; }
     const L = translatedContext(lightCv);
-    // darker ambient: the station leans on its OWN lights (the lamp cuts below punch brighter
-    // pools out of this). Built as an opaque MASK drawn once at LIGHT.ambient alpha, so the
-    // per-rect fills UNION instead of stacking — overlapping footprints (and the new tall-wall
-    // reach above/below them) never double-darken.
     const capH = Math.max(2, Math.round(WALL.capH));
     // up-reach must never exceed the pixels the wall art actually paints — anything past the
     // wall's top edge darkens BARE SPACE, which reads as a floating shadow band above rooms
@@ -5273,6 +5311,7 @@ const StationBake = (() => {
     crownRects = [];       // ...and the crown rects the ambient cut reads back
     cornerFaceRects = [];  // actual curved wall pixels, shared with the light receiver
     doorOcclusion = [];
+    faceRuns = new Map();
     crownReach = new Map();   // ...and the corner crown's measured reach, which the mask erase reads back
     VX = viewport ? viewport.x : 0; VY = viewport ? viewport.y : 0;
     CW = viewport ? viewport.w : W; CH = viewport ? viewport.h : H;
@@ -5309,9 +5348,9 @@ const StationBake = (() => {
   }
 
   // Build the clip during the bake, so the frame loop never reads surface pixels.
-  function interiorLightPath(cv) {
+  function interiorLightPath(cv, preRead) {
     if (typeof Path2D === 'undefined') return null;
-    const pixels=cv.getContext('2d').getImageData(0,0,cv.width,cv.height).data;
+    const pixels = preRead || cv.getContext('2d').getImageData(0,0,cv.width,cv.height).data;
     const path=new Path2D();
     let active=new Map();
     for(let y=0;y<=cv.height;y++) {
@@ -5331,7 +5370,7 @@ const StationBake = (() => {
   // Navigation fixtures sit in the flat front armour panels. Keep them well
   // clear of corner bevels, corridor mouths, panel seams and the wall crown.
   // Validate the entire housing since neighbouring rooms can hide a panel.
-  function hullNavLights(baseCv, interiorCv) {
+  function hullNavLights(baseCv, interiorCv, preInside) {
     const result = [];
     // Navigation hardware belongs to spacecraft cladding, not masonry, timber,
     // plaster, glass buildings or hedges. Filter before joining facade runs so
@@ -5341,7 +5380,7 @@ const StationBake = (() => {
     if (!eligible.length) return result;
     if (!baseCv.getContext('2d').getImageData) return result;
     const base = baseCv.getContext('2d').getImageData(0,0,CW,CH).data;
-    const inside = interiorCv.getContext('2d').getImageData(0,0,CW,CH).data;
+    const inside = preInside || interiorCv.getContext('2d').getImageData(0,0,CW,CH).data;
     const skirt = Math.max(4,Math.round(WALL.skirt));
     const onShell = (x,y) => {
       for(let yy=y-2;yy<=y+2;yy++)for(let xx=x-2;xx<=x+2;xx++) {
@@ -5387,7 +5426,8 @@ const StationBake = (() => {
     if (!setBakeState(geo, viewport)) return blankBake(geo);
     const baseCv = buildBase();
     const { lightCv, interiorCv, flickers, lamps } = buildLightMap();
-    const navLights = chunk ? [] : hullNavLights(baseCv, interiorCv), interiorPath = chunk ? null : interiorLightPath(interiorCv);
+    const inside = !chunk && interiorCv.getContext('2d').getImageData ? interiorCv.getContext('2d').getImageData(0, 0, CW, CH).data : null;
+    const navLights = chunk ? [] : hullNavLights(baseCv, interiorCv, inside), interiorPath = chunk ? null : interiorLightPath(interiorCv, inside);
     const doorOccluders = chunk ? [] : buildDoorOccluders(baseCv);
     return { baseCv, lightCv, interiorCv, interiorPath, navLights, doorOccluders, W: geo.W, H: geo.H, origin: geo.origin, flickers, lamps, wallFixtures,
       viewport: viewport || { x: 0, y: 0, w: geo.W, h: geo.H }, doorRecords: doorOcclusion, glassRects: viewportRects };
@@ -5676,7 +5716,7 @@ const StationBake = (() => {
     if (!setBakeState(geo, null)) return null;
     const plan = nextSurfaces() && WorldSurface.paintFixtures ? WorldSurface.paintFixtures(null, G, fixtureOpts()) : [];
     if (cells.some(c => paintedIn(c.wallFixtures, c) !== paintedIn(plan, c))) return null;
-    const baseCv = canvas(W, H), lightCv = canvas(W, H), interiorCv = canvas(W, H);
+    const baseCv = canvas(W, H), lightCv = canvas(W, H), interiorCv = readbackCanvas(W, H);
     for (const [cv, field] of [[baseCv, 'baseCv'], [lightCv, 'lightCv'], [interiorCv, 'interiorCv']]) {
       const g = cv.getContext('2d'); g.imageSmoothingEnabled = false;
       for (const c of cells) if (c[field]) g.drawImage(c[field], c.x, c.y);
@@ -5687,7 +5727,8 @@ const StationBake = (() => {
     doorOcclusion = unique([].concat(...cells.map(c => c.doorRecords)), d => 'd' + d.x + ',' + d.y + ',' + d.w + ',' + d.h + ',' + d.sortY);
     viewportRects = unique([].concat(...cells.map(c => c.glassRects)), v => 'g' + v.x + ',' + v.y + ',' + v.w + ',' + v.h);
     lampPos = []; wallFixtures = plan;
-    const navLights = hullNavLights(baseCv, interiorCv), interiorPath = interiorLightPath(interiorCv);
+    const inside = interiorCv.getContext('2d').getImageData ? interiorCv.getContext('2d').getImageData(0, 0, W, H).data : null;
+    const navLights = hullNavLights(baseCv, interiorCv, inside), interiorPath = interiorLightPath(interiorCv, inside);
     const doorOccluders = buildDoorOccluders(baseCv);
     return { baseCv, lightCv, interiorCv, interiorPath, navLights, doorOccluders, W: geo.W, H: geo.H, origin: geo.origin,
       flickers: baked.flickers, lamps: baked.lamps, wallFixtures, viewport: { x: 0, y: 0, w: geo.W, h: geo.H },

@@ -65,16 +65,17 @@ const World = (() => {
   if (typeof WorldRenderer !== 'undefined' && WorldRenderer.enabled()) Object.assign(CRT, WorldRenderer.PHOSPHOR);
   let _warpCv = null, _warpCtx = null;   // the barrel-warp snapshot buffer — see drawCurve()
   let _lut = null, _lutKey = '', _outImg = null;   // CPU per-pixel barrel-warp inverse-map LUT + output buffer — see buildLUT()/drawCurveCPU()
-  let _gl = null, _glc = null, _glProg = null, _glTex = null, _glKLoc = null, _glAberrLoc = null, _glVigLoc = null, _glOverLoc = null, _glReady = false, _glFailed = false;   // GPU barrel-warp (WebGL) — see initGL()/drawCurveGL()
-  let _glProbeOk = false, _glProbeTries = 0, _glProbeSkip = 0, _glProbeClean = 0, _glProbeCv = null;   // one-time GL output sanity probe — see drawCurveGL()
-  let _glSharpLoc = null, _glInvWLoc = null, _glInvHLoc = null;
+  let _gl = null, _glc = null, _glProg = null, _glTex = null, _glKLoc = null, _glAberrLoc = null, _glVigLoc = null, _glOverLoc = null, _glReady = false, _glFailed = false;
+  let _glProbeOk = false, _glProbeTries = 0, _glProbeSkip = 0, _glProbeClean = 0, _glProbeCv = null;
+  let _glSharpLoc = null, _glInvWLoc = null, _glInvHLoc = null, _glPostLoc = null, _glTexW = 0, _glTexH = 0, _glPostDone = false, _glGraded = false, _scanPat = null, _scanPatKey = '', _maskPat = null, _maskPatKey = '';
   function glContextLost(gl) {
     try { return !!(gl && typeof gl.isContextLost === 'function' && gl.isContextLost()); }
-    catch (_) { return true; }   // an unreadable context is no safer to blit than a proven-lost one
+    catch (_) { return true; }
   }
   function abandonCurveGL(reason) {
     if (!_glFailed) console.warn('[crt] ' + reason + ' — switching to CPU fallback');
-    _glFailed = true; _glReady = false;
+    _glFailed = true; _glReady = false; _glTexW = _glTexH = 0; _glPostDone = false;
+    if (_glGraded) { _glGraded = false; try { if (cv && cv.classList) cv.classList.remove('stage-gl-graded'); } catch (_) {} }
     return false;
   }
   // whole-frame per-channel means via a 16×16 GPU downscale (~1KB readback) — the probe's sampler.
@@ -109,7 +110,7 @@ const World = (() => {
   let fitW = 0, fitH = 0;   // canvas size the last fitCamera() framed against — a fit on a hidden/degenerate stage doesn't count as a real view
   const MINZ = 0.5, MAXZ = 6;
   const clampz = (v, a, b) => v < a ? a : v > b ? b : v;
-  let drag = null, hoverAgent = null, onClick = null, onArcade = null, onOutbox = null, onMissionBoard = null, onTrophyCase = null, onPluginTerminal = null, onBayAssign = null, onIntakeFeed = null, onIntakeSample = null, onDesk = null, wakeAt = 0;
+  let drag = null, hoverAgent = null, onClick = null, onArcade = null, onOutbox = null, onMissionBoard = null, onTrophyCase = null, onPluginTerminal = null, onBayAssign = null, onIntakeFeed = null, onIntakeSample = null, onDesk = null, onGear = null, wakeAt = 0;
   let camLerp = null;   // {scale,panX,panY} target — a gentle one-on-one framing for voice conversations
   let arrivalScene = null;
   let wakeDark = 0, wakeDarkTarget = 0, awakeFrozen = false;   // the AWAKENING: a darkness veil that lifts to first light, + a freeze so the newborn holds still during its first meeting
@@ -681,7 +682,7 @@ const World = (() => {
     const next = station.projectGeometry(typeof StationBake !== 'undefined' ? StationBake.WALL : {});
     const previousGeo = geo;
     const oldOrigin = geo ? geo.origin : null;
-    geo = next; T = geo.TILE;
+    geo = next; T = geo.TILE; if (typeof PropRemaster !== 'undefined' && PropRemaster.ensureProps) PropRemaster.ensureProps(geo.props); if (typeof IndustrialTextures !== 'undefined' && IndustrialTextures.ensureStation) IndustrialTextures.ensureStation(geo);
     computeOkCache.clear();        // G0.7: placements changed — re-answer "can this agent's room actually run?"
     placeDesk();
     compileRouting();              // recompile the RoutingPlan (+ POST to the sidecar) — the single point floor edits flow through
@@ -1693,8 +1694,8 @@ const World = (() => {
       hoverBay = (hit || hoverOutbox || hoverCrate) ? null : boundBayAt(wp);   // LINE WATCH: a bound bay's lamp glance
       if (hoverCrate) hoverBeltTile = null;   // one voice: the crate's glance replaces the belt's route tag under it
       hoverPlate = (hit || hoverOutbox || hoverCrate || hoverBay) ? null : lwPlateAt(wp);   // LINE WATCH: an INBOX's whole reading
-      hoverCap = (hit || hoverOutbox || hoverCrate || hoverBay || hoverPlate) ? null : capPropAt(wp);   // ORG P33: a capability prop's GLANCE nameplate — no pointer: its click does nothing until Andrew picks one, and a pointer would promise it
-      cv.style.cursor = (hit || hoverOutbox || hoverCrate || (hoverBay && failedBayAt(wp)) || arcadeAt(wp) || missionBoardAt(wp) || trophyCaseAt(wp) || pluginTerminalAt(wp) || unboundBayAt(wp) || intakeSampleAt(wp) || intakeFeedAt(wp) || (onDesk && deskAt(wp))) ? 'pointer' : 'default';   // arcade cabinets + a stacked OUTBOX + the MISSION BOARD + the TROPHY CASE + an unbound BAY + a complete-line INBOX + a starved INTAKE are clickable too
+      hoverCap = (hit || hoverOutbox || hoverCrate || hoverBay || hoverPlate) ? null : capPropAt(wp);   // ORG P33: a capability prop's GLANCE nameplate; its click opens STATION GEAR (Andrew's pick, 2026-12-06)
+      cv.style.cursor = (hit || hoverOutbox || hoverCrate || (hoverBay && failedBayAt(wp)) || arcadeAt(wp) || missionBoardAt(wp) || trophyCaseAt(wp) || pluginTerminalAt(wp) || unboundBayAt(wp) || intakeSampleAt(wp) || intakeFeedAt(wp) || (onDesk && deskAt(wp)) || (onGear && hoverCap)) ? 'pointer' : 'default';   // arcade cabinets + a stacked OUTBOX + the MISSION BOARD + the TROPHY CASE + an unbound BAY + a complete-line INBOX + a starved INTAKE are clickable too
     });
     cv.addEventListener('mouseup', ev => {
       if (kindleArmed) { kindleHolding = false; return; }   // releasing during the kindle lets the spark ebb
@@ -1737,6 +1738,9 @@ const World = (() => {
       // DESK SCREEN: an agent's workstation opens THAT agent's work — live steps while it runs, its last job at rest
       const dk = onDesk ? deskAt(wp) : null;
       if (dk) { onDesk({ agentId: dk.agentId, propId: dk.propId, clientX: ev.clientX, clientY: ev.clientY }); return; }
+      // STATION GEAR: a desk nobody sits at, or a machine that grants a power, opens the window about it (floorgear.js)
+      const gp = onGear ? capPropAt(wp) : null;
+      if (gp) { onGear({ propId: gp.p.id, type: gp.p.t }); return; }
       // an UNBOUND bay's nag says CLICK — the click opens the assign flow (BUILD MODE bay picker), closing the loop
       const ub = unboundBayAt(wp);
       if (ub && onBayAssign) { onBayAssign(ub.id); return; }
@@ -1806,7 +1810,7 @@ const World = (() => {
 
   function resize() {
     if (!cv) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     // TEXT SIZE zoom (stationui applySettings sets body.style.zoom): zoom shrinks the canvas's
     // layout px while the painted box stays the same device size, so without this factor the
     // station upscales soft. Multiplying back keeps the bitmap 1:1 with device pixels; mouse
@@ -1837,16 +1841,20 @@ const World = (() => {
     frame(performance.now(), true);   // forced: a resize blanked the bitmap, so the pacer may not skip this one
   }
 
+  let occludedPaused = false;
   function start() {
+    occludedPaused = false;
     if (running) return;
     running = true; last = performance.now(); if (!floorLiveAt) floorLiveAt = last;
-    // a floor coming back to life (BUILD MODE exit) re-asks its line numbers NOW — a step test run while the editor held the
-    // floor otherwise waited up to a minute before the INBOX plate counted it (2026-09-28 retest)
     try { if (typeof LineWatch !== 'undefined' && typeof fetch !== 'undefined') lineStatsSoon(); } catch (_) {}
     frame(last);
-    handedBake = null;   // BUILD MODE's floor is taken by this first frame's rebake or not at all
+    handedBake = null;
   }
   function stop() { cancelArrival(); running = false; cancelScheduled(); }
+  function setStageOccluded(v) {
+    if (v) { if (running) { occludedPaused = true; stop(); } }
+    else if (occludedPaused) { occludedPaused = false; start(); }
+  }
   /* FRAME CAP (HUD widget, 2026-09-29): an opt-in ceiling on how often the floor is DRAWN. Frames in between are
      skipped whole; the simulation still reads the real clock, so bodies move at their true speed, just drawn fewer
      times a second. 0 = no caller cap (the station's own RENDER PACING below then decides). */
@@ -2651,11 +2659,11 @@ const World = (() => {
      still draws at 60, 144 while panning). Any hand on the window, any live run or any wake event ends the rest: the director
      comes back on its own rules. Nothing caps a frame rate here. */
   const CINE_REST_MS = 5 * 60000;
-  let idleRenderer = false, runSeenAt = 0, cineRestMs = CINE_REST_MS;
+  let idleRenderer = true, runSeenAt = 0, cineRestMs = CINE_REST_MS;
   function setCinecamRest(ms) { cineRestMs = Math.max(1000, +ms || CINE_REST_MS); }   // DEV knob (perf-idle-ab P7 only), like setCinecamIdle
   try {
     const q = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('idleRenderer') : null;
-    idleRenderer = q != null ? (q === '1' || q === 'on') : (typeof localStorage !== 'undefined' && localStorage.getItem('starnet.idleRenderer') === '1');
+    idleRenderer = q != null ? (q === '1' || q === 'on') : !(typeof localStorage !== 'undefined' && localStorage.getItem('starnet.idleRenderer') === '0');
   } catch (_) {}
   function liveRunCount() { let n = 0; for (const runs of liveRunsByAgent.values()) n += runs.size; return n; }
   // a pure read (cameraDbg calls it): cinecamTick stamps runSeenAt while a run is live, restWakeOn when a wake event is heard
@@ -3770,6 +3778,15 @@ const World = (() => {
   // in its own pass UNDER every body and prop, because a decal y-sorted with the bodies buries whoever
   // walks across its northern rows (a 4×3 rug sorts at its SOUTH edge, so an agent standing on its top
   // row sorted first and the rug painted straight over the agent — "agents can't walk on the rug").
+  /* HUNG HIGH ON THE BACK WALL (2026-11-28, Andrew of the target cafe and lounge: "its the back walls ... that look so perfect"):
+     a window is FLAT, so it takes no deck and the low counters and cabinets of the back row stand in front of it, and it is
+     drawn this many tiles up the wall face, above their tops, as the windows in his target rooms hang. A sconce hangs beside a
+     window at its middle, and its light comes from where it hangs. */
+  const WALL_HUNG = { viewport: 1.75, wall_sconce: 2.15, gym_rack: 1.7, pegboard: 1.9, wall_schematic: 1.9, schedule_board: 1.66, briefing_screen: 0.79, wave_scope: 1.75, scoreboard: 1.9,
+    // the wall pieces of the work rooms painted for him (round 15, 2026-11-30)
+    // (one hung over a tall machine hangs above its top: drawn in the floor pass, anything standing in front covers it)
+    waveform_panel: 2.4, surgical_light: 2.35, engine_display: 2.4, gauge_strip: 0.33, socket_board: 2.6,
+    pinboard_drawings: 1.75, story_board: 1.6, beacon_strip: 0.6, situation_monitor: 1.34, traffic_monitor: 1.53, chart_screens: 1.6, exchange_board: 0.9, arch_whiteboard: 0.82, build_board: 1.24, plate_shelf: 1.9, /* the space rooms (round 20) */ coolant_valves: 1.95, observation_slit: 2.26, coolant_header: 2.07, manifest_terminal: 1.9, small_viewport: 2.5, cycle_panel: 1.87, nav_relay: 2.33, helm_viewport: 2.42, attitude_panel: 2.2 };
   function isFlatProp(t) {
     if (typeof PropSprites === 'undefined' || !PropSprites.spec) return false;
     const s = PropSprites.spec(t);
@@ -7280,10 +7297,11 @@ const World = (() => {
     PropSprites.drawLightResponse(p, light);
   }
 
-  function paintPropShadows(g) {
+  function paintPropShadows(g, worldRes) {
     g.save();
     try {
-      g.setTransform(scale,0,0,scale,panX,panY);g.imageSmoothingEnabled=false;
+      if (worldRes > 0) g.setTransform(worldRes,0,0,worldRes,0,0); else g.setTransform(scale,0,0,scale,panX,panY);
+      g.imageSmoothingEnabled=false;
       if(typeof Path2D!=='undefined'&&geo&&geo.zoneGrid){
         if(shadowReceiverGeo!==geo){
           shadowReceiverGeo=geo;shadowReceiverPath=new Path2D();
@@ -7296,30 +7314,38 @@ const World = (() => {
         g.clip(shadowReceiverPath);
       }
       PropSprites.setCtx(g);
-      if(geo&&geo.props)for(const p of geo.props)if(propOnScreen(p))PropSprites.drawShadow(p,station&&station.mountOf?station.mountOf(p):null);
+      if(geo&&geo.props)for(const p of geo.props)if(worldRes>0||propOnScreen(p))PropSprites.drawShadow(p,station&&station.mountOf?station.mountOf(p):null);
       if(desk&&!deskPropId)PropSprites.drawShadow({t:'desk',x:desk.tx,y:desk.ty,w:desk.w,h:desk.h},null);
     } finally {g.restore();PropSprites.setCtx(ctx);}
   }
 
-  // Prop ART changed (a remaster repair batch, a user prop decoded): only the screen-space shadow layer holds prop
-  // pixels, so clear its stamp and the next frame repaints it. StationBake never reads prop art — a full rebake here
-  // was a ~2.5 s freeze per repair batch on a large station (review finding world-render-03).
   function invalidatePropShadows() { if (propShadowLayer) propShadowLayer.stamp = null; }
   function drawPropShadows() {
     if(typeof PropSprites==='undefined'||!PropSprites.drawShadow)return;
     if(!propShadowLayer){
       const image=document.createElement('canvas'),g=image.getContext('2d');
-      if(!g){paintPropShadows(ctx);return;}
+      if(!g){paintPropShadows(ctx,0);return;}
       propShadowLayer={image,g,stamp:null};
       image.addEventListener('contextlost',()=>{propShadowLayer=null;},{once:true});
     }
     const layer=propShadowLayer;
-    // Screen-resolution cache: no second resampling of the shaped shadows.
-    // Camera movement, edits, rebakes and the synthetic desk invalidate it.
+    const maxDim=geo?Math.max(geo.W||0,geo.H||0):0;
+    const worldRes=maxDim>0?Math.min(4,Math.max(1,Math.min(Math.ceil(scale||1),Math.floor(4096/maxDim)))):0;
+    if(worldRes>0&&geo.W*worldRes<=4096&&geo.H*worldRes<=4096){
+      const stamp=['w',worldRes,geo.W,geo.H,deskPropId,desk&&desk.tx,desk&&desk.ty,desk&&desk.w,desk&&desk.h].join('|');
+      if(layer.stamp!==stamp||layer.geo!==geo||layer.bake!==cache){
+        const iw=Math.ceil(geo.W*worldRes),ih=Math.ceil(geo.H*worldRes);
+        if(layer.image.width!==iw||layer.image.height!==ih){layer.image.width=iw;layer.image.height=ih;}
+        layer.g.setTransform(1,0,0,1,0,0);layer.g.clearRect(0,0,iw,ih);paintPropShadows(layer.g,worldRes);
+        layer.stamp=stamp;layer.geo=geo;layer.bake=cache;
+      }
+      ctx.drawImage(layer.image,0,0,geo.W,geo.H);
+      return;
+    }
     const stamp=[scale,panX,panY,cv.width,cv.height,deskPropId,desk&&desk.tx,desk&&desk.ty,desk&&desk.w,desk&&desk.h].join('|');
     if(layer.stamp!==stamp||layer.geo!==geo||layer.bake!==cache){
       if(layer.image.width!==cv.width||layer.image.height!==cv.height){layer.image.width=cv.width;layer.image.height=cv.height;}
-      layer.g.clearRect(0,0,cv.width,cv.height);paintPropShadows(layer.g);
+      layer.g.clearRect(0,0,cv.width,cv.height);paintPropShadows(layer.g,0);
       layer.stamp=stamp;layer.geo=geo;layer.bake=cache;
     }
     ctx.save();
@@ -7506,7 +7532,15 @@ const World = (() => {
         // FLOOR DECALS never enter the y-sort: they are paint on the deck, so they go in the floor pass
         // and everything else — props, crates, bodies — is drawn ON them. Decals carry no seat/mount/live
         // state (no `use` row, nothing stands on them), so this branch skips work the decal cannot use.
-        if (isFlatProp(p.t)) { decals.push(p); continue; }
+        if (isFlatProp(p.t)) {
+          decals.push(p);
+          // (a flat piece that gives light, a wall sconce or a deck light, lights the room from where it is drawn)
+          if (PropSprites.EMIT && PropSprites.EMIT[p.t] && PropSprites.lightOf) {
+            const hung = Object.assign({}, p, { y: p.y - (WALL_HUNG[p.t] || 0) }), lt = PropSprites.lightOf(hung, false, reduceMotion(), null);
+            if (lt) propLights.push(Object.assign({}, lt, { originX: (p.x + (p.w || 1) / 2) * T, originY: (hung.y + (p.h || 1) / 2) * T }));
+          }
+          continue;
+        }
         const harnessWork = (p.t === 'outbox' && outboxLit) || (p.t === 'bay' && bayLit(p, now)) || workstationLit(p);
         const work = harnessWork || leisureProps.has(p.id);
         // G0.2/G0.3 live desk truth: a LIT assigned workstation carries its agent's real activity heat
@@ -7649,7 +7683,7 @@ const World = (() => {
     // lets a body walk across a rug: the rug is already down when the sorted items paint over it.
     if (decals.length && typeof PropSprites !== 'undefined') {
       PropSprites.setCtx(ctx); PropSprites.setNow(now);
-      for (const p of decals) if (propOnScreen(p)) PropSprites.draw(p, false);
+      for (const p of decals) if (propOnScreen(p)) PropSprites.draw(WALL_HUNG[p.t] ? Object.assign({}, p, { y: p.y - WALL_HUNG[p.t] }) : p, false);
     }
     /* THE SHADOW PASS — every standing prop's cast shadow, on the deck (over the rugs), before any item
        paints. One pass rather than per-item so a shadow can never land on a neighbour's body: the props
@@ -7894,36 +7928,26 @@ const World = (() => {
   function drawCRT(now) {
     if (!cv || document.body.classList.contains('no-scan')) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = cv.width, H = cv.height;
-    /* COLOUR BLEED — the beam does not stop at a pixel edge; every bright edge smears a hair to the right.
-       The frame is drawn over itself shifted one device pixel, additively at a low alpha. One full-frame
-       draw (GPU-trivial), before the lines so they cut it too. CRT.bleed = strength (0 = off). */
-    if (CRT.bleed > 0.001) {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = Math.min(1, CRT.bleed);
-      ctx.drawImage(cv, Math.max(1, Math.round(dpr)), 0);
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
+    if (!_glPostDone) {
+      if (CRT.bleed > 0.001) {
+        ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = Math.min(1, CRT.bleed);
+        ctx.drawImage(cv, Math.max(1, Math.round(dpr)), 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+      }
+      if (CRT.scan > 0) {
+        ctx.globalCompositeOperation = 'source-over';
+        const sc = scanCanvas(CRT.scan, CRT.pitch, dpr);
+        if (!_scanPat || _scanPatKey !== _scanKey) { _scanPat = ctx.createPattern(sc, 'repeat'); _scanPatKey = _scanKey; }
+        ctx.fillStyle = _scanPat; ctx.fillRect(0, 0, W, H);
+      }
+      if (CRT.mask > 0.001) {
+        ctx.globalCompositeOperation = 'multiply'; ctx.globalAlpha = Math.min(1, CRT.mask);
+        const mc = maskCanvas(dpr);
+        if (!_maskPat || _maskPatKey !== _maskKey) { _maskPat = ctx.createPattern(mc, 'repeat'); _maskPatKey = _maskKey; }
+        ctx.fillStyle = _maskPat; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+      }
     }
-    if (CRT.scan > 0) {                               // soft neutral scanlines, drawn straight on top of the feed
-      ctx.globalCompositeOperation = 'source-over';
-      const sc = scanCanvas(CRT.scan, CRT.pitch, dpr);
-      ctx.fillStyle = ctx.createPattern(sc, 'repeat'); ctx.fillRect(0, 0, W, H);
-    }
-    /* PHOSPHOR MASK — the aperture grille. A real tube is three phosphor stripes per triad, and the eye reads
-       that fine vertical RGB rhythm as "a screen" even when it cannot resolve it. A 3px-wide tile (R, G, B
-       columns at a low multiply) laid over the whole feed; at 4K it tightens to the device pixel like the
-       scanlines do. CRT.mask scales it (0 = off). */
-    if (CRT.mask > 0.001) {
-      ctx.globalCompositeOperation = 'multiply';
-      ctx.globalAlpha = Math.min(1, CRT.mask);
-      ctx.fillStyle = ctx.createPattern(maskCanvas(dpr), 'repeat'); ctx.fillRect(0, 0, W, H);
-      ctx.globalAlpha = 1;
-    }
-    /* THE ROLL BAR — the faint bright band that drifts down an old set every so often (a vertical-hold
-       hiccup). One soft horizontal gradient, additive, sweeping the frame over ~2.6s then absent for ~14s;
-       phase is derived from the clock so it needs no state. Steady under reduced motion. CRT.roll = strength. */
     if (CRT.roll > 0.001 && !reduceMotion()) {
       const PER = 16800, SWEEP = 2600, t = now % PER;
       if (t < SWEEP) stillMove('fx'); else noteDue(now - t + PER, now);   // STILL: a sweeping band is motion; the next sweep is due
@@ -7936,16 +7960,11 @@ const World = (() => {
         ctx.fillStyle = g; ctx.fillRect(0, y - hh, W, hh * 2);
       }
     }
-    if (CRT.film > 0) {
-      // A restrained density curve: mix C with C*C, so mids deepen while true
-      // black and emissive highlights stay intact. No gray lift or blurred copy.
-      // Shared after both warp paths, before grain; same-size self-blit is sharp.
-      ctx.globalCompositeOperation = 'multiply';
-      ctx.globalAlpha = Math.min(.5, CRT.film);
-      ctx.drawImage(cv, 0, 0);
-      ctx.globalAlpha = 1;
+    if (!_glPostDone && CRT.film > 0) {
+      ctx.globalCompositeOperation = 'multiply'; ctx.globalAlpha = Math.min(.5, CRT.film);
+      ctx.drawImage(cv, 0, 0); ctx.globalAlpha = 1;
     }
-    if (CRT.fade > 0) {                               // soft faded matte (cool-neutral, no yellow) — CRT.fade
+    if (!_glPostDone && CRT.fade > 0) {
       ctx.globalCompositeOperation = 'lighter';
       ctx.fillStyle = 'rgba(' + Math.round(11 * CRT.fade) + ',' + Math.round(12 * CRT.fade) + ',' + Math.round(15 * CRT.fade) + ',1)';
       ctx.fillRect(0, 0, W, H);
@@ -7953,20 +7972,14 @@ const World = (() => {
     const staticLevel = Number.isFinite(CRT.staticLevel) ? Math.max(0, Math.min(2, CRT.staticLevel)) : 1;
     const grain = CRT.grain * staticLevel;
     if (grain > 0.001) {
-      // Visible tube static: full-range, zero-centred noise. Overlay preserves
-      // black and mean scene density; its old narrow tile/low alpha rounded to
-      // almost nothing on this dark feed. Keep speckles at one CSS pixel so a
-      // high-DPI display does not average them away into an invisible finish.
       const fi = reduceMotion() ? 0 : Math.floor(now / 66);
       if (!reduceMotion()) noteDue((fi + 1) * 66, now);   // STILL: the static steps every 66 ms — each step lands on its own vsync
       const jx = (fi * 53) % GRAIN_S, jy = (fi * 97) % GRAIN_S;
-      ctx.globalCompositeOperation = 'overlay';
-      ctx.globalAlpha = Math.min(.65, grain);
+      ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = Math.min(.65, grain);
       ctx.setTransform(dpr, 0, 0, dpr, jx * dpr, jy * dpr);
       ctx.fillStyle = grainPattern();
       ctx.fillRect(-jx, -jy, Math.ceil(W / dpr), Math.ceil(H / dpr));
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 1;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
     }
     ctx.globalCompositeOperation = 'source-over';
   }
@@ -8039,53 +8052,53 @@ const World = (() => {
     _lut = lut; _lutKey = key;
   }
   function drawCurve(now) {
-    if (!cv || (CRT.curve <= 0 && !sharpAmt()) || document.body.classList.contains('no-scan')) return;
+    _glPostDone = false;
+    if (!cv || (CRT.curve <= 0 && !sharpAmt()) || document.body.classList.contains('no-scan')) {
+      if (_glGraded) { _glGraded = false; if (cv && cv.classList) cv.classList.remove('stage-gl-graded'); }
+      return;
+    }
     const k = Math.max(0, +CRT.curve || 0), W = cv.width, H = cv.height;
-    if (!_glFailed && drawCurveGL(k, W, H)) return;   // GPU path (near-free); on any failure it flips _glFailed
-    drawCurveCPU(k, W, H);                             // CPU fallback (per-pixel LUT) — identical look, heavier
+    if (!_glFailed && drawCurveGL(k, W, H)) return;
+    if (_glGraded) { _glGraded = false; if (cv && cv.classList) cv.classList.remove('stage-gl-graded'); }
+    drawCurveCPU(k, W, H);
   }
 
-  // GPU barrel warp: upload the frame as a texture and remap it in a fragment shader (same inverse of
-  // ro = rs·(1 - k·rs²), same vignette). No per-pixel CPU loop, no getImageData/putImageData → near-free.
   function initGL(W, H) {
     if (_glReady || _glFailed) return _glReady;
     try {
       _glc = document.createElement('canvas'); _glc.width = W; _glc.height = H;
-      // A WebView/GPU reset reports context loss as WebGL state, not a JavaScript exception. Mark the GPU path
-      // unusable immediately; the next drawCurve() frame takes the existing pixel-identical CPU warp.
       _glc.addEventListener('webglcontextlost', ev => {
         try { ev.preventDefault(); } catch (_) {}
         abandonCurveGL('WebGL context lost');
       }, false);
-      _gl = _glc.getContext('webgl', { premultipliedAlpha: false, preserveDrawingBuffer: true }) ||
-            _glc.getContext('experimental-webgl', { premultipliedAlpha: false, preserveDrawingBuffer: true });
+      _gl = _glc.getContext('webgl', { premultipliedAlpha: false, preserveDrawingBuffer: false }) ||
+            _glc.getContext('experimental-webgl', { premultipliedAlpha: false, preserveDrawingBuffer: false });
       if (!_gl) throw new Error('no webgl');
       const gl = _gl;
       const vs = 'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }';
-      const fs = 'precision highp float; varying vec2 vUv; uniform sampler2D uTex; uniform float uK; uniform float uAberr; uniform float uVig; uniform float uOver; uniform float uSharp; uniform float uInvW; uniform float uInvH;\n' +
+      const fs = 'precision highp float; varying vec2 vUv; uniform sampler2D uTex; uniform float uK; uniform float uAberr; uniform float uVig; uniform float uOver; uniform float uSharp; uniform float uInvW; uniform float uInvH; uniform vec4 uPost;\n' +
         (typeof WorldRenderer !== 'undefined' ? WorldRenderer.DETAIL_GLSL : 'vec3 detailAt(vec2 uv,vec3 col){return col;}\n') +
         'void main(){\n' +
-        // uOver shrinks the output radius BEFORE the inverse, so the corner lands inside the warp's reach
-        // instead of falling out of domain and being filled black. uOver = 1.0 is the old behaviour exactly.
         '  vec2 n = (vUv-0.5)*2.0/uOver; float ro = length(n); float rs = ro;\n' +
         '  for(int i=0;i<6;i++){ float g = rs*(1.0-uK*rs*rs)-ro; float dg = 1.0-3.0*uK*rs*rs; rs = rs - g/dg; }\n' +
         '  float scale = ro>1e-5 ? rs/ro : 1.0; vec2 sUv = n*scale*0.5+0.5;\n' +
-        '  if(sUv.x<0.0||sUv.x>1.0||sUv.y<0.0||sUv.y>1.0){ gl_FragColor = vec4(0.0,0.0,0.0,1.0); return; }\n' +
-        // CHROMATIC ABERRATION (Slice 5a): fringe the channels along the radial direction, offset ∝ curve·r²,
-        // so edges split R/B and the center stays clean. uAberr scales the whole effect (0 = none).
-        '  vec3 col;\n' +
-        '  if(uAberr>0.0001){\n' +
-        '    vec2 dir = ro>1e-5 ? n/ro : vec2(0.0);\n' +
-        '    float amt = uAberr * (0.008 + uK*0.06) * ro*ro;\n' +   // grows toward the bowed edges
-        '    vec2 offs = dir * amt;\n' +
-        '    float r = texture2D(uTex, sUv + offs).r;\n' +
-        '    float gg = texture2D(uTex, sUv).g;\n' +
-        '    float b = texture2D(uTex, sUv - offs).b;\n' +
-        '    col = vec3(r, gg, b);\n' +
-        '  } else { col = texture2D(uTex, sUv).rgb; }\n' +
-        '  col = detailAt(sUv,col);\n' +
-        '  float vig = clamp(1.0-uVig*ro*ro, 0.0, 1.0);\n' +
-        '  gl_FragColor = vec4(col*vig, 1.0);\n' +
+        '  vec3 col = vec3(0.0);\n' +
+        '  if(sUv.x>=0.0&&sUv.x<=1.0&&sUv.y>=0.0&&sUv.y<=1.0){\n' +
+        '    if(uAberr>0.0001){\n' +
+        '      vec2 dir = ro>1e-5 ? n/ro : vec2(0.0);\n' +
+        '      vec2 offs = dir * (uAberr * (0.008 + uK*0.06) * ro*ro);\n' +
+        '      col = vec3(texture2D(uTex, sUv + offs).r, texture2D(uTex, sUv).g, texture2D(uTex, sUv - offs).b);\n' +
+        '    } else { col = texture2D(uTex, sUv).rgb; }\n' +
+        '    col = detailAt(sUv,col) * clamp(1.0-uVig*ro*ro, 0.0, 1.0);\n' +
+        '  }\n' +
+        '  if(uPost.w>0.5){\n' +
+        '    if(uPost.x>0.0){ float py = floor((1.0 - vUv.y) / uInvH); float a = uPost.x * (0.5 + 0.5 * cos(6.2831853 * mod(py, uPost.w) / uPost.w)); col *= (1.0 - a); }\n' +
+        '    if(uPost.y>0.0){ col = mix(col, col*col, min(0.5, uPost.y)); }\n' +
+        '    if(uPost.z>0.0){ col = min(vec3(1.0), col + vec3(0.043137, 0.047059, 0.058824) * uPost.z); }\n' +
+        '    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));\n' +
+        '    col = clamp(((mix(vec3(luma), col, 1.14) - 0.5) * 1.08 + 0.5) * 0.94, 0.0, 1.0);\n' +
+        '  }\n' +
+        '  gl_FragColor = vec4(col, 1.0);\n' +
         '}';
       const mk = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
         if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s)); return s; };
@@ -8095,20 +8108,21 @@ const World = (() => {
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
       gl.useProgram(prog);
       const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);   // one big triangle covers the quad
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
       const loc = gl.getAttribLocation(prog, 'aPos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       _glTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, _glTex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);   // NEAREST → crisp pixel art, matches the CPU path
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);   // canvas row 0 is top; flip so texcoords line up right-side-up
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0);
       _glKLoc = gl.getUniformLocation(prog, 'uK'); _glAberrLoc = gl.getUniformLocation(prog, 'uAberr');
       _glVigLoc = gl.getUniformLocation(prog, 'uVig'); _glOverLoc = gl.getUniformLocation(prog, 'uOver');
       _glSharpLoc = gl.getUniformLocation(prog, 'uSharp');
       _glInvWLoc = gl.getUniformLocation(prog, 'uInvW'); _glInvHLoc = gl.getUniformLocation(prog, 'uInvH');
-      _glProg = prog; _glReady = true;
+      _glPostLoc = gl.getUniformLocation(prog, 'uPost');
+      _glProg = prog; _glReady = true; _glTexW = _glTexH = 0;
       return true;
     } catch (e) { _gl = null; return abandonCurveGL('WebGL curve unavailable: ' + ((e && e.message) || String(e))); }
   }
@@ -8117,26 +8131,18 @@ const World = (() => {
       if (!initGL(W, H)) return false;
       const gl = _gl;
       if (glContextLost(gl)) return abandonCurveGL('WebGL context lost before draw');
-      // GROW-ONLY drawing buffer (10-02): resizing a WebGL canvas makes Chrome wait on the GPU, and a seam drag
-      // resized it every frame (~5ms of a 16ms frame, a stuttering drag). The warp draws into the W×H BOTTOM-LEFT
-      // corner (GL's viewport origin) of a buffer rounded up to 256px, and only that corner is blitted back —
-      // the same pixels, without a reallocation per frame.
       const bw = Math.max(_glc.width, Math.ceil(W / 256) * 256), bh = Math.max(_glc.height, Math.ceil(H / 256) * 256);
       if (_glc.width !== bw || _glc.height !== bh) { _glc.width = bw; _glc.height = bh; }
       if (glContextLost(gl)) return abandonCurveGL('WebGL context lost during resize');
-      // OUTPUT SANITY PROBE (2026-07-20, the mac theme-wash report): the warp only MOVES pixels and
-      // applies a channel-NEUTRAL vignette, so the frame's global per-channel ratios must survive it.
-      // WKWebView's GL sits on a different backend (ANGLE-on-Metal) than Windows — a channel-order/
-      // tint divergence there recolors the ENTIRE feed while every 2D pass stays correct. Compare the
-      // whole frame's channel ratios (16×16 GPU downscale, ~1KB read) before/after on a few chromatic
-      // frames; on divergence, warn with both readings and hand the session to drawCurveCPU
-      // (pixel-identical by construction). Zero cost after validation.
       const probing = !_glProbeOk && _glProbeTries < 30 && (_glProbeSkip++ % 45) === 0;
       let pre = null;
       if (probing) { try { pre = probeMeans(cv); } catch (_) { _glProbeTries = 30; pre = null; } }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const fuse = _glProbeOk && !pre && CRT.bleed <= 0.001 && CRT.mask <= 0.001 && CRT.roll <= 0.001;
       gl.viewport(0, 0, W, H);
       gl.bindTexture(gl.TEXTURE_2D, _glTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv);   // upload the composited frame
+      if (_glTexW !== W || _glTexH !== H) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv); _glTexW = W; _glTexH = H; }
+      else { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, cv); }
       gl.uniform1f(_glKLoc, k);
       if (_glAberrLoc) gl.uniform1f(_glAberrLoc, Math.max(0, CRT.aberr || 0));
       if (_glVigLoc) gl.uniform1f(_glVigLoc, vigAmt());
@@ -8144,13 +8150,13 @@ const World = (() => {
       if (_glSharpLoc) gl.uniform1f(_glSharpLoc, sharpAmt());
       if (_glInvWLoc) gl.uniform1f(_glInvWLoc, 1 / W);
       if (_glInvHLoc) gl.uniform1f(_glInvHLoc, 1 / H);
+      if (_glPostLoc) gl.uniform4f(_glPostLoc, fuse ? Math.max(0, +CRT.scan || 0) : 0, fuse ? Math.max(0, +CRT.film || 0) : 0, fuse ? Math.max(0, +CRT.fade || 0) : 0, fuse ? Math.max(2, Math.round((CRT.pitch || 1) * dpr)) : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      // Context loss is deliberately checked AGAIN after GPU work and BEFORE the destructive clear below.
-      // WebGL commands on a lost context are specified to no-op instead of throwing; without this guard the
-      // dead offscreen canvas is copied over a healthy 2D frame and the camera feed goes permanently black.
       if (glContextLost(gl)) return abandonCurveGL('WebGL context lost during draw');
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'source-over';
-      ctx.clearRect(0, 0, W, H); ctx.drawImage(_glc, 0, _glc.height - H, W, H, 0, 0, W, H);   // blit the warped W×H corner back onto the visible feed
+      ctx.clearRect(0, 0, W, H); ctx.drawImage(_glc, 0, _glc.height - H, W, H, 0, 0, W, H);
+      _glPostDone = fuse;
+      if (fuse !== _glGraded) { _glGraded = fuse; if (cv && cv.classList) cv.classList.toggle('stage-gl-graded', fuse); }
       if (pre) {
         const post = probeMeans(cv);   // cv now holds the blitted GL output
         const preSum = pre[0] + pre[1] + pre[2], postSum = post[0] + post[1] + post[2];
@@ -9530,7 +9536,7 @@ const World = (() => {
     if (!geo || !geo.props || typeof WorldModel === 'undefined' || !WorldModel.grantLabelForProp) return null;
     for (const p of geo.props) {
       const cap = station && station.capForProp ? station.capForProp(p.t) : null;
-      if (!cap || cap === 'computer' || cap === 'plugin') continue;   // a desk opens its DESK SCREEN; a plugin terminal its window
+      if (!cap || cap === 'plugin' || (cap === 'computer' && p.agentId && bodyForAgent(p.agentId))) continue;   // an occupied desk opens its DESK SCREEN; a plugin terminal its window
       const x0 = p.x * T, y0 = p.y * T - 6;
       const x1 = (p.x + (p.w || 1)) * T, y1 = (p.y + (p.h || 1)) * T + 4;
       if (!(wp.x >= x0 && wp.x < x1 && wp.y >= y0 && wp.y < y1)) continue;
@@ -9572,6 +9578,7 @@ const World = (() => {
   function setOnMissionBoard(fn) { onMissionBoard = fn; }   // G1b: click a placed MISSION BOARD → open the quest log
   function setOnTrophyCase(fn) { onTrophyCase = fn; }   // G3b: click a placed TROPHY CASE → open the trophy surface
   function setOnPluginTerminal(fn) { onPluginTerminal = fn; }   // click a placed PLUGIN TERMINAL → that plugin's window (or why not)
+  function setOnGear(fn) { onGear = fn; }   // STATION GEAR: click an empty desk or a capability prop → the window about it (floorgear.js)
   function setOnDesk(fn) { onDesk = fn; }   // DESK SCREEN: click an agent's workstation → that agent's live work (deskscreen.js)
   // G2.3 — the live uncollected-crate count (ReturnStore's pending ledger); 0 when the store isn't loaded (headless tests).
   function returnCrates() {
@@ -12064,8 +12071,12 @@ const World = (() => {
       // B1 carry-over (stabilization plan C0-5): a fire StarNet's spend check paused or refused (failureCode spend_history_unavailable: spend
       // history incomplete) is no broken routine. It stays on its schedule (cron-store markRun), so every fire ends here until the spend item
       // is settled, and "✕ routine failed — error" named neither the pause nor its way out: it says both (COUNT AS, and where it is)
-      else if (p.outcome === 'failed' && p.failureCode === 'spend_history_unavailable') hudNote('✕ routine failed — paused by the spend check: StarNet’s spend history is incomplete. Settle it with COUNT AS in SETTINGS › SPENDING LIMITS; the routine stays on its schedule', 'warn', { kind: 'alert', go: ses });
+      else if (p.outcome === 'failed' && p.failureCode === 'spend_history_unavailable') hudNote('✕ routine failed — paused by the spend check: StarNet’s spend history is incomplete. Settle it with COUNT AS in SETTINGS › USAGE; the routine stays on its schedule', 'warn', { kind: 'alert', go: ses });
       else if (p.outcome === 'failed') hudNote('✕ routine failed' + (failedWhy ? ' — ' + failedWhy : ''), 'warn', { kind: 'alert', go: ses });
+      // (2026-11-30) a fire that FINISHED but was not allowed some of its actions (cron.result's refused / refusedTools: the lead run's calls a
+      // gate refused or withheld, cron-driver finishFire) is no "routine completed": it says how many and which, in the words its ROUTINES row
+      // uses (RunOutcome.notAllowedSaid), as a warning that always shows; one bell entry per routine (key), not one per fire
+      else if (p.outcome === 'ok' && Number(p.refused) > 0 && typeof RunOutcome !== 'undefined' && typeof RunOutcome.notAllowedSaid === 'function') hudNote('⚠ routine finished, but ' + RunOutcome.notAllowedSaid(p.refused, p.refusedTools), 'warn', { kind: 'alert', go: ses, key: 'cron-not-allowed:' + String(p.jobId || '') });
       // its result is in the routine's own session (and HISTORY under AUTOMATE › ROUTINES), never in DELIVERABLES › TO REVIEW
       else if (p.outcome === 'ok') hudNote('◷ routine completed', 'good', { go: ses }, 'cronDigest');
     });
@@ -12139,7 +12150,7 @@ const World = (() => {
       const usd = +p.usd, cap = +p.cap;
       const scopeWord = p.scope === 'run' ? 'this run' : (p.scope === 'day' ? 'today' : 'the global pool');
       const money = v => U.usd(v);
-      if (usd >= cap) hudNote('⛔ budget cap hit for ' + scopeWord + ' — ' + money(usd) + ' of ' + money(cap), 'warn', { kind: 'alert', key: 'budget:' + p.scope, go: { term: 'settings', section: 'budget' } });
+      if (usd >= cap) hudNote('■ budget cap hit for ' + scopeWord + ' — ' + money(usd) + ' of ' + money(cap), 'warn', { kind: 'alert', key: 'budget:' + p.scope, go: { term: 'settings', section: 'budget' } });
       else hudNote('⚠ budget warning for ' + scopeWord + ' — ' + money(usd) + ' of ' + money(cap) + ' (' + Math.round(usd / cap * 100) + '%)', 'warn', { kind: 'alert', key: 'budget:' + p.scope, go: { term: 'settings', section: 'budget' } });
     });
     // LOW CREDITS MADE VISIBLE (2026-07-25): the balance the user BOUGHT is running out. Distinct from
@@ -12149,7 +12160,7 @@ const World = (() => {
     U.bus.on('credits.low', p => {
       if (!p || !isFinite(+p.balanceUsd)) return;
       const bal = U.usd(+p.balanceUsd);
-      if (p.exhausted) hudNote('⛔ out of credits — ' + bal + ' left; managed runs will refuse until you add more', 'warn', { kind: 'alert', key: 'credits', go: { term: 'settings', section: 'providers' } });
+      if (p.exhausted) hudNote('■ out of credits — ' + bal + ' left; managed runs will refuse until you add more', 'warn', { kind: 'alert', key: 'credits', go: { term: 'settings', section: 'providers' } });
       else hudNote('⚠ credits running low — ' + bal + ' left, under the ' + U.usd(+p.thresholdUsd) + ' a run can reserve', 'warn', { kind: 'alert', key: 'credits', go: { term: 'settings', section: 'providers' } });
     });
     // G0.4 CAPDENIED MADE VISIBLE: the run genuinely STOPPED at the capability gate (loop.js emits this
@@ -12158,7 +12169,7 @@ const World = (() => {
     U.bus.on('capdenied', p => {
       flashDesk(p && p.agentId, '#ff4a3d');
       const need = (p && p.need) || 'capability';
-      hudNote('⛔ run blocked — ' + (need === 'compute' ? 'no computer in its room' : ('missing ' + need)), 'warn', { kind: 'alert' });
+      hudNote('■ run blocked — ' + (need === 'compute' ? 'no computer in its room' : ('missing ' + need)), 'warn', { kind: 'alert' });
     });
     // G0.8 RUN-ERROR DISTRESS: the run died mid-flight (model call / dispatcher / loop guard). The chat
     // panel already prints the message; now the FLOOR reacts too — the red desk strobe + one short flat
@@ -12206,30 +12217,25 @@ const World = (() => {
     });
     // CONNECTOR PORTALS — make the external on-ramp LIVE: poll each configured server's state so a placed
     // portal glows green/amber/red, and pulse it when ITS tools fire (an mcp__<connectorId>__* tool call).
-    const connIds = [];
+    const connIds = []; let _lastConnSig = null, _lastSpotConn = null;
     function pollConnectors() {
       if (typeof fetch === 'undefined' || typeof PropSprites === 'undefined') return;
       fetch(apiUrl('/api/connectors')).then(r => { if (!r.ok) throw new Error('http ' + r.status); return r.json(); }).then(j => {
-        const list = (j && j.connectors) || []; connIds.length = 0;
+        const list = (j && j.connectors) || []; connIds.length = 0; let sig = '';
         for (const c of list) {
-          connIds.push(c.id);
-          PropSprites.setConnectorState(c.id, c.state === 'up' ? 'connected' : (c.state === 'error' ? 'error' : 'offline'), c.toolCount);
+          const st = c.state === 'up' ? 'connected' : (c.state === 'error' ? 'error' : 'offline');
+          connIds.push(c.id); sig += c.id + ':' + st + ':' + (c.toolCount || 0) + ';';
+          PropSprites.setConnectorState(c.id, st, c.toolCount);
         }
-        // T3: a SUCCESSFUL poll is authoritative — drop any tracked portal absent from it so a removed/unbound
-        // connector stops glowing green (a FAILED poll stays in .catch below and keeps the last-known state).
-        if (PropSprites.reconcileConnectors) PropSprites.reconcileConnectors(connIds);
-        motionWake();   // STILL: a portal's new state is drawn on the next vsync
-      }).catch(() => {});   // E4/E6f: on failure keep the last-known portal states — never blank them from an error body
+        if (sig !== _lastConnSig) { _lastConnSig = sig; if (PropSprites.reconcileConnectors) PropSprites.reconcileConnectors(connIds); motionWake(); }
+      }).catch(() => {});
     }
-    // idle CPU piece 3 (2026-10-20): 5 s on screen, a 30 s floor while away, a catch-up on return (pauseBridge stops it)
     connPollFn = pollConnectors; pollConnectors(); connPollTimer = (typeof PollGate !== 'undefined' && PollGate.every) ? PollGate.every(pollConnectors, { ms: 5000, immediate: false }) : setInterval(pollConnectors, 5000);
-    // JUKEBOX dead-vs-live: poll Spotify's OAuth connected state so a placed jukebox reads DEAD (unplugged)
-    // until the user connects Spotify in TOOLSETS, then comes alive. Same keep-last-known-on-failure contract.
     function pollSpotify() {
       if (typeof fetch === 'undefined' || typeof PropSprites === 'undefined' || !PropSprites.setSpotifyConnected) return;
       fetch(apiUrl('/api/spotify/status')).then(r => { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
-        .then(j => { PropSprites.setSpotifyConnected(!!(j && j.connected)); motionWake(); })   // STILL: the jukebox wakes on the next vsync
-        .catch(() => {});   // keep last-known on a failed poll (mirrors the connector contract)
+        .then(j => { const on = !!(j && j.connected); if (on !== _lastSpotConn) { _lastSpotConn = on; PropSprites.setSpotifyConnected(!!(j && j.connected)); motionWake(); } })
+        .catch(() => {});
     }
     spotifyPollFn = pollSpotify; pollSpotify(); spotifyPollTimer = (typeof PollGate !== 'undefined' && PollGate.every) ? PollGate.every(pollSpotify, { ms: 5000, immediate: false }) : setInterval(pollSpotify, 5000);
     // TRUTH (audit T1 finding 5): the per-prop capability SURGE must reflect the tool's REAL OUTCOME, not the
@@ -12700,7 +12706,7 @@ const World = (() => {
      camera (scale, pan, a lock, an ease, a scripted move) is here — frameReviewRoom's cut (the builder frames what it built
      from a timer) waited out a still interval until the final fixes; test/render-still.test.js walks the source and fails a
      new camera API left out. */
-  const WAKE_API = new Set(['init', 'frameReviewRoom', 'loadStation', 'spawn', 'spawnAgent', 'despawnAgent', 'setSkin', 'relabel', 'setActivityFor', 'dropRun',
+  const WAKE_API = new Set(['init', 'setStageOccluded', 'frameReviewRoom', 'loadStation', 'spawn', 'spawnAgent', 'despawnAgent', 'setSkin', 'relabel', 'setActivityFor', 'dropRun',
     'focusBody', 'lockBody', 'restoreCamera', 'setOverlays', 'setChatFocus', 'chatFocusPing', 'setActivity', 'wakeIn',
     'beginAwakening', 'playArrival', 'cancelArrival', 'setWakeProgress', 'igniteSpark', 'armKindle', 'kindleHold', 'camPushIn',
     'camCreep', 'camPunch', 'camPullBack', 'awakenTurn', 'truthPulse', 'beginFlood', 'collapseFlood', 'endAwakening',
@@ -12714,7 +12720,7 @@ const World = (() => {
     }
     return api;
   }
-  return wakeOnCall({ init, rebake, invalidatePropShadows, frameReviewRoom, renderStill, renderStillOfTiles, crewFrames, crt: CRT, renderPace, slagLog: () => (slaglog ? slaglog.recent() : []),
+  return wakeOnCall({ init, rebake, invalidatePropShadows, setStageOccluded, frameReviewRoom, renderStill, renderStillOfTiles, crewFrames, crt: CRT, renderPace, slagLog: () => (slaglog ? slaglog.recent() : []),
     // STILL WAKE: voice.js flips Voice.isSpeaking / isListening from audio and STT callbacks between frames (the hero's talk
     // track, the listening ring, a voice-held bubble) — it calls this on every flip so the change lands on the next vsync
     voiceChanged: () => { motionWake(); },
@@ -12764,7 +12770,7 @@ const World = (() => {
        floor to the router. `station: false` = no floor loaded (nothing is known). */
     planStatus: () => Object.assign({ station: !!station, pending: !!(station && (geoDirty || !geo)),
       errors: (routingPlan && routingPlan.errors ? routingPlan.errors : []).filter(e => !e.warn), hash: routingPlan ? routingPlan.hash : null }, planPoster.state()),
-    loadStation, spawn, spawnAgent, despawnAgent, setSkin, relabel, setActivityFor, agentRunsLive, dropRun: dropRunFromPage, focusBody, lockBody, cameraMode, cameraState, restoreCamera, setFrameCap, yieldToUi, setOverlays, setCinecamIdle, setCinecamRest, setIdleRenderer, idleRendererOn: () => idleRenderer, setChatFocus, chatFocusPing, start, stop, setActivity, wakeIn, beginAwakening, playArrival, cancelArrival, setWakeProgress, igniteSpark, armKindle, kindleHold, camPushIn, camCreep, camPunch, camPullBack, awakenTurn, truthPulse, beginFlood, collapseFlood, endAwakening, releaseAwakening, awakeningHeld, say, focusAgent, getActivity: () => activity, getUse: () => (agent ? agent.usingProp : null), setOnClick, setOnArcade, setOnOutbox, setOnMissionBoard, setOnTrophyCase, setOnPluginTerminal, setOnDesk, setOnBayAssign, setOnIntakeFeed, setOnIntakeSample, refit, pauseBridge, resumeBridge, linkState, _dbgSeedRun, _dbgAgeRun, _dbgReconcile, _dbgSweep, _dbgSendTo, _dbgLinkState, _dbgDropBridge, _dbgCurveState, _dbgLoseCurveContext, _dbgLoseCanvases, _dbgCanvasLoss, _dbgKillStageContext, _dbgStageState, _dbgBeltLegibility, _dbgPropClientPoint, _dbgDeskClientPoint, _dbgSleep, _dbgUseProp, _dbgArrive, _dbgLeisure,
+    loadStation, spawn, spawnAgent, despawnAgent, setSkin, relabel, setActivityFor, agentRunsLive, dropRun: dropRunFromPage, focusBody, lockBody, cameraMode, cameraState, restoreCamera, setFrameCap, yieldToUi, setOverlays, setCinecamIdle, setCinecamRest, setIdleRenderer, idleRendererOn: () => idleRenderer, setChatFocus, chatFocusPing, start, stop, setActivity, wakeIn, beginAwakening, playArrival, cancelArrival, setWakeProgress, igniteSpark, armKindle, kindleHold, camPushIn, camCreep, camPunch, camPullBack, awakenTurn, truthPulse, beginFlood, collapseFlood, endAwakening, releaseAwakening, awakeningHeld, say, focusAgent, getActivity: () => activity, getUse: () => (agent ? agent.usingProp : null), setOnClick, setOnArcade, setOnOutbox, setOnMissionBoard, setOnTrophyCase, setOnPluginTerminal, setOnDesk, setOnGear, setOnBayAssign, setOnIntakeFeed, setOnIntakeSample, refit, pauseBridge, resumeBridge, linkState, _dbgSeedRun, _dbgAgeRun, _dbgReconcile, _dbgSweep, _dbgSendTo, _dbgLinkState, _dbgDropBridge, _dbgCurveState, _dbgLoseCurveContext, _dbgLoseCanvases, _dbgCanvasLoss, _dbgKillStageContext, _dbgStageState, _dbgBeltLegibility, _dbgPropClientPoint, _dbgDeskClientPoint, _dbgSleep, _dbgUseProp, _dbgArrive, _dbgLeisure,
     // AGENT GROWTH: XpStore pushes pre-computed Xp.compute() snapshots here; pulseLevelUp fires
     // the addressed body's gold ring. The colony headline is the top-bar STATION chip.
     setXp: (agentId, a) => {

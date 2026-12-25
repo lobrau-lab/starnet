@@ -23,7 +23,7 @@ const A = require('./_assert.js');
 const ROOT = path.resolve(__dirname, '..');
 const SCAN_DIRS = ['test', 'dev'];
 const GATES = ['test/fast.list', 'test/http.list'];
-const SIDE_LISTS = ['test/slow.list', 'test/flaky.list', 'test/customer-journeys.list', 'test/hermes-strengths.list'];
+const SIDE_LISTS = ['test/slow.list', 'test/flaky.list', 'test/serial.list', 'test/customer-journeys.list', 'test/hermes-strengths.list'];
 
 /* A file here is a known, explained exception — not a place to park a test that is inconvenient. Fix it and gate it. */
 const UNGATED = {
@@ -33,7 +33,7 @@ const UNGATED = {
     'as frontend/app/kepler-showcase.js) or the test needs fixing; then gate it on test/fast.list. Tracked as ' +
     'qa/bugs/48b6ecac-kepler-relay-preset-the-fabrication-room-is-walk.md.',
   'dev/industrial-textures/projection-effects-pixels.test.cjs':
-    'A QA raster generator, not a regression step: every run rewrites docs/station-remaster/projection-effects/' +
+    'A QA raster generator, not a regression step: every run rewrites art/station-remaster/projection-effects/' +
     'state-pixels.png and pixel-checks.json in the working tree, and its canvas fallback is a path on one machine.'
 };
 

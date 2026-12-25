@@ -20,28 +20,35 @@
      run.ended    { runId, agentId, streamId, reason, usd, error, outcome, failureCode?, tone }   (outcome: RunOutcome's, review r7; tone:
                                                   RunOutcome.look's — ok · ask · stop · warn · bad — the phone's toast and row colour, review 9.3)
      approval.opened / approval.closed            from the shared registry
-     station      { name, payload }               the station floor's own redacted feed (SSE tee) */
+     station      { name, payload }               the station floor's own redacted feed (SSE tee)
+
+   PICTURES FROM THE PHONE (attach): a phone sends a picture in parts; the last part saves it with the desk's own
+   attachment saver (sidecar/attachments.js, the agent's workspace .attachments/ folder) and the phone gets back the same
+   reference the desk's composer gets. A send names those references by path, and the host only accepts paths it saved
+   for THAT phone and agent: a phone never points a turn at any other file. The run expands them exactly as a desk turn. */
 'use strict';
+const nodePath = require('path');
 const SchedulerState = require('../scheduler-state.js');
 const SteeringMessage = require('../../frontend/app/steering-message.js');
 
 const { note } = require('../failopen.js');
 const { withVoiceStyle } = require('./voice-style.js');
-const { TaskIntent } = require('../../frontend/app/fork.js');   // the held-call stamp a phone step reads as "not run yet"
+const { makeRunFrames } = require('./run-frames.js');   // the run.* frames a phone reads (the held-call stamp, the coalescer, the typed end)
 // TYPED OUTCOMES: a finished run's state on the phone is its recorded outcome, read through the ONE resolver every surface shares
 const RunOutcome = require('../../frontend/app/runoutcome.js');
 // TURN IDENTITY: the one turnId grammar, the phone host's mint ('ph' + runId) and the client time conversion
 const TurnKinds = require('../../frontend/app/turnkinds.js');
 const TurnMerge = require('../../frontend/app/turnmerge.js');
 const TurnWindow = require('../turn-window.js');
-const TurnView = require('../turn-view.js');   // the display view's forgotten side channel rides to the identity block (commit 11)
-
-const TEXT_FLUSH_MS = 250;
+const TurnView = require('../turn-view.js');
+const TurnAttachment = require('../turn-attachment.js');   // wordsOf: a turn sent with only pictures has no words to show (its label is not said)   // the display view's forgotten side channel rides to the identity block (commit 11)
 
 function makeRemoteHost(d) {
   const now = d.now;
   if (typeof now !== 'function') throw new Error('makeRemoteHost needs an injected clock (deps.now)');
   const remoteRuns = new Map();   // runId -> { ac, agentId, streamId, deviceId, startedAt }
+  const uploads = new Map();      // deviceId|upload -> { agentId, mime, name, parts, bytes, at }: a picture still arriving
+  const saved = new Map();        // deviceId -> Map(path -> { agentId, ref }): pictures this host saved for that phone (newest last)
   const clip = (s, n) => String(s == null ? '' : s).slice(0, n);
   const spriteSetOf = (skin) => { try { return (d.spriteSet && d.spriteSet(skin)) || ''; } catch (e) { note('remote.host.spriteSet', e); return ''; } };
   const broadcast = (evt) => { try { d.broadcast(evt); } catch (e) { note('remote.host.d.broadcast', e); } };
@@ -56,6 +63,7 @@ function makeRemoteHost(d) {
   }
 
   async function status() {
+    dropStaleUploads();   // a phone asks for status every few seconds: an upload it abandoned is let go here too
     const live = d.liveRuns();
     for (const [runId, r] of remoteRuns) if (!live.some(x => x.runId === runId)) live.push({ runId, agentId: r.agentId, startedAt: r.startedAt, source: 'remote' });
     const busy = new Map();
@@ -90,8 +98,10 @@ function makeRemoteHost(d) {
   function deskSessions() {
     let list = [];
     try { list = (d.deskSessions && d.deskSessions()) || []; } catch (e) { note('remote.host.deskSessions', e); list = []; }
-    return Array.isArray(list) ? list.filter(w => w && typeof w.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(w.id) && !w.archived && w.conversationMode !== 'group' && w.worker !== true) : [];
+    return Array.isArray(list) ? list.filter(listedSession) : [];
   }
+  // a desk session a phone lists: a well-formed id, not archived, not a group chat, not a delegated worker's own thread
+  function listedSession(w) { return !!w && typeof w.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(w.id) && !w.archived && w.conversationMode !== 'group' && w.worker !== true; }
   // a delegated worker's own thread is the asking conversation's record, never a phone thread of its own
   function workerStreams() {
     try { return new Set(((d.workerThreadIds && d.workerThreadIds()) || []).map(String)); }
@@ -202,16 +212,47 @@ function makeRemoteHost(d) {
     return out.slice(0, o.limit).map(r => Object.assign({}, r, { title: redactText(r.title), preview: redactText(r.preview) }));
   }
 
+  /* WHICH CONVERSATIONS A PHONE SEES, as one yes/no (#205: a desk run streams to the phones only inside one of these). The
+     thread list's own rule above: never the global stream or a background lane (cron, night shift, workshop), never a
+     delegated worker's thread, and a desk session only while the list would show it (not archived, not a group chat, not
+     a worker). A save that cannot be read says no (a phone is never shown more on an error). */
+  function seesStream(streamId) {
+    const id = String(streamId == null ? '' : streamId);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || id === 'global' || /^(cron|nightshift|workshop)-/.test(id)) return false;
+    if (workerStreams().has(id)) return false;
+    let raw;
+    try { raw = d.deskSessions ? d.deskSessions() : []; } catch (e) { note('remote.host.seesStream', e); return false; }
+    if (!Array.isArray(raw)) return false;
+    const w = raw.find(x => x && x.id === id);
+    return !w || listedSession(w);
+  }
+
   /* A PAGE OF A CONVERSATION: the newest `limit` turns before the newest `before` ones, within a byte budget so it
      always fits one sealed frame through the relay. A phone that asks for pages ({ page: true }) is also told how
      many older turns remain, and pulls them with SHOW EARLIER, so a long conversation is never cut off. */
   const THREAD_BUDGET = 180 * 1024;
+  /* a user turn's attachments as the phone may show them: references only (never bytes), each under the agent's
+     .attachments/ folder (the one place the desk and this host save them), so the phone fetches them with `fetch` */
+  function attachmentsOf(r) {
+    if (!r || r.role !== 'user' || !Array.isArray(r.attachments)) return null;
+    const out = [];
+    for (const a of r.attachments) {
+      if (out.length >= 16) break;
+      if (!a || typeof a !== 'object' || typeof a.path !== 'string' || a.path.indexOf('.attachments/') !== 0 || a.path.indexOf('..') >= 0) continue;
+      out.push({ path: clip(a.path, 300), name: clip(redactText(clip(a.name, 200)), 200), kind: a.kind === 'image' ? 'image' : 'file', mediaType: clip(a.mediaType, 100) });
+    }
+    if (!out.length) return null;
+    /* a turn sent with only pictures is stored with their label ('[image: name]') as its words: labelOnly tells a phone that draws the
+       pictures not to print the label too. An ADDED field, never a changed one: a phone app from before pictures keeps showing the
+       label it always showed (an emptied `typed` would leave it an empty bubble) */
+    return TurnAttachment.wordsOf(r) === '' ? { attachments: out, labelOnly: true } : { attachments: out };
+  }
   async function thread(o) {
     const all = mergedTurns(o.streamId, undefined, true);
     const cursor = Number(o.beforeRowId);
     const cursorAt = Number.isSafeInteger(cursor) && cursor > 0 ? all.findIndex(r => r.streamId === o.streamId && r.rowId >= cursor) : -1;
     const end = cursorAt >= 0 ? cursorAt : Number.isSafeInteger(cursor) && cursor > 0 ? all.length : Math.max(0, all.length - (Number(o.before) || 0));
-    const rows = all.slice(Math.max(0, end - (o.limit || 60)), end).map(r => Object.assign({ role: r.role, agentId: r.agentId || null, ts: r.ts || null, content: clip(r.content, 20000) }, TurnMerge.idsOf(r), typeof r.typed === 'string' ? { typed: clip(r.typed, 20000) } : null, isFileRow(r) ? { deliverable: TurnKinds.deliverableFields(r.deliverable) } : null, isSteerRow(r) && r.noteId ? { noteId: r.noteId } : null));
+    const rows = all.slice(Math.max(0, end - (o.limit || 60)), end).map(r => Object.assign({ role: r.role, agentId: r.agentId || null, ts: r.ts || null, content: clip(r.content, 20000) }, TurnMerge.idsOf(r), typeof r.typed === 'string' ? { typed: clip(r.typed, 20000) } : null, isFileRow(r) ? { deliverable: TurnKinds.deliverableFields(r.deliverable) } : null, isSteerRow(r) && r.noteId ? { noteId: r.noteId } : null, attachmentsOf(r)));
     let used = 0, keep = rows.length;
     for (let i = rows.length - 1; i >= 0; i--) { used += Buffer.byteLength(JSON.stringify(rows[i])) + 1; if (used > THREAD_BUDGET && i < rows.length - 1) break; keep = i; }
     const page = rows.slice(keep);
@@ -236,6 +277,15 @@ function makeRemoteHost(d) {
     if (!who) return { ok: false, error: 'there is no agent called ' + o.agentId + ' on this station' };
     const cred = d.credentials(o.agentId);
     if (!cred || !cred.ok) return { ok: false, error: (cred && cred.error) || 'this agent has no model set up yet' };
+    const mine = saved.get(String(o.deviceId || '')) || new Map();
+    const refs = [];
+    for (const p of Array.isArray(o.attachments) ? o.attachments : []) {
+      const hit = mine.get(String(p));
+      if (!hit || hit.agentId !== o.agentId) return { ok: false, error: 'that picture is no longer on the station — attach it again' };
+      if (!refs.includes(hit.ref)) refs.push(hit.ref);
+    }
+    const text = String(o.text == null ? '' : o.text);
+    if (!text.trim() && !refs.length) return { ok: false, error: 'the message is empty' };
     const streamId = o.streamId || ('remote_' + String(o.agentId).replace(/[^A-Za-z0-9_-]/g, '_') + '_' + now().toString(36)).slice(0, 64);
     const runId = d.newId();
     // this phone turn's id: the phone's own (a relay resend stays one turn), else this run's ('ph' + runId, never looked up)
@@ -255,47 +305,23 @@ function makeRemoteHost(d) {
       d.turnDual.record('window', Object.assign({ caller: 'phone', streamId, runId }, TurnWindow.compare(legacyReplay(), canonical, streamId)));
       return canonical;
     }) : replay();
-    const messages = prior.concat([{ role: 'user', content: o.text }]);
+    // a turn with pictures carries their references exactly as a desk turn does (runOnce expands them for the model)
+    const messages = prior.concat([refs.length ? { role: 'user', content: text, attachments: refs.map(r => Object.assign({}, r)) } : { role: 'user', content: text }]);
     let isTask = true;
     // the agent's last turn rides along, as on COMMS and the channels: "yes" to "want me to draft it?" is a TASK (tools),
     // not chat that can only promise (sweep 2026-10-02)
     let priorAgentTurn = '';
     for (let i = messages.length - 2; i >= 0; i--) if (messages[i] && messages[i].role === 'assistant') { priorAgentTurn = String(messages[i].content || ''); break; }
-    try { if (typeof d.classify === 'function') isTask = !!d.classify(o.text, { priorAgentTurn }); } catch (e) { note('remote.host.classify', e); }
+    try { if (typeof d.classify === 'function' && text.trim()) isTask = !!d.classify(text, { priorAgentTurn }); } catch (e) { note('remote.host.classify', e); }
     // An unproven history rejects before acceptance. It must not leave a live phone run whose
     // runOnce/finally was never scheduled (including a failed affirmative cache-removal proof).
     remoteRuns.set(runId, rec);
-    noteRecent({ runId, agentId: o.agentId, streamId, title: clip(o.text.replace(/\s+/g, ' ').trim(), 80), startedAt: rec.startedAt, endedAt: null, live: true });
+    noteRecent({ runId, agentId: o.agentId, streamId, title: clip(text.replace(/\s+/g, ' ').trim() || (refs.length === 1 ? 'a picture' : refs.length + ' pictures'), 80), startedAt: rec.startedAt, endedAt: null, live: true });
 
-    // the reply, coalesced: a phone on cellular gets a few frames a second, not one per token
-    let buf = '', timer = null, errMsg = null, errCode = '', reason = null, usd = 0, end = null;   // end: the lead's own agent.run.end, as stamped
-    /* The reply only GROWS, so a frame carries only what is new (and where it starts): resending the whole reply four
-       times a second made a long answer cost its full size every quarter second on the station's uplink. Every eighth
-       frame (two seconds) is the whole text again, so a phone that missed a piece is put right at once. */
-    let sent = 0, flushes = 0;
-    const flush = () => {
-      timer = null;
-      const full = clip(buf, 20000);
-      flushes += 1;
-      if (sent > 0 && full.length >= sent && flushes % 8) { if (full.length > sent) broadcast({ type: 'run.delta', runId, at: sent, add: full.slice(sent) }); }
-      else broadcast({ type: 'run.text', runId, text: full });
-      sent = full.length;
-    };
-    const emit = (name, payload) => {
-      const p = payload || {};
-      // a delegated worker's lifecycle rides the lead's emit (orchestration forwards it): a worker that errored and
-      // was recovered from must not turn THIS run's phone result red — the same runId filter harness.js applies.
-      if ((name === 'agent.run.error' || name === 'agent.run.end') && p.runId && p.runId !== runId) return;
-      if (name === 'agent.token') { buf += (p.delta || ''); if (!timer) timer = setTimeout(flush, TEXT_FLUSH_MS); }
-      else if (name === 'agent.tool_call') { buf = ''; sent = 0; broadcast({ type: 'run.tool', runId, callId: String(p.callId || ''), name: clip(p.name, 80), summary: clip(p.argsSummary, 400) }); }
-      else if (name === 'agent.tool_result') {
-        // a call the Task Brief held did NOT run: never a ✕ failed step on the phone (fork.js TaskIntent.GATE_HELD)
-        const held = TaskIntent.isGateHeld(p);
-        broadcast(Object.assign({ type: 'run.step', runId, callId: String(p.callId || ''), ok: held ? null : (!!p.ok && !p.isError), ms: Number(p.ms) || 0 }, held ? { held: true } : {}));
-      }
-      else if (name === 'agent.run.error') { errMsg = clip(p.message || 'run error', 400); errCode = String(p.failureCode || ''); }
-      else if (name === 'agent.run.end') { reason = p.reason || null; end = p; if (typeof p.usd === 'number' && isFinite(p.usd)) usd = Math.max(usd, p.usd); }
-    };
+    // the reply, coalesced: a phone on cellular gets a few frames a second, not one per token (run-frames.js: the ONE coalescer,
+    // shared with the desk runs a phone now watches too, #205)
+    const frames = makeRunFrames({ runId, broadcast });
+    const emit = frames.emit;
     const prompt = (call, tool) => d.askConsent({ agentId: o.agentId, runId, signal: ac.signal, call, tool, surface: 'remote', onPrompt: () => {} });
 
     broadcast({ type: 'run.started', runId, agentId: o.agentId, streamId, turnId });
@@ -319,21 +345,66 @@ function makeRemoteHost(d) {
       // setting cannot be read, the phone asks (never more power on an error).
       connectorAuthority: { withholdHostPower: phoneAsksFirst(o.deviceId) },
       taskKey: 'remote:' + (o.deviceId || 'phone'), taskSource: 'remote'
-    })).catch((e) => { errMsg = errMsg || clip((e && e.message) || e, 400); })
+    })).catch((e) => { frames.fail((e && e.message) || e); })
       .finally(() => {
-        if (timer) { clearTimeout(timer); flush(); }
+        frames.settle();
         remoteRuns.delete(runId);
+        const { errMsg, end } = frames.state;
         // TYPED OUTCOMES: ok only when the run SUCCEEDED (a provider-cut 'done', a spending or step limit is not ok), and the ended
         // reason reads its outcome (RunOutcome.reasonOf: 'cut_short'); a run that never reported its end is an error, never 'done'
         noteRecent({ runId, endedAt: now(), live: false, ok: !errMsg && !!end && RunOutcome.ofEnd(end, null).ok });
-        // (additive, review r7) the run's ONE outcome rides beside its reason (the lead's own end and error, RunOutcome.ofEnd; a run aborted
-        // before its end was stopped): the phone push (index.js remoteNotify) said "finished" for any end that raised no error event
-        const oc = end ? RunOutcome.ofEnd(end, errMsg ? { failureCode: errCode } : null)
-          : (ac.signal.aborted && !errMsg ? { outcome: 'stopped', failureCode: '' } : RunOutcome.ofEnd(null, errMsg ? { failureCode: errCode } : null));
-        broadcast(Object.assign({ type: 'run.ended', runId, agentId: o.agentId, streamId, reason: reason ? RunOutcome.reasonOf(end) : (ac.signal.aborted ? 'stopped' : 'error'), usd, error: errMsg, outcome: oc.outcome, tone: RunOutcome.look(oc).tone },
-          oc.failureCode ? { failureCode: oc.failureCode } : null));
+        // (additive, review r7) the run's ONE outcome rides beside its reason (run-frames.js endFrame): the phone push (index.js
+        // remoteNotify) said "finished" for any end that raised no error event
+        broadcast(frames.endFrame({ agentId: o.agentId, streamId, aborted: ac.signal.aborted }));
       });
     return { runId, streamId };
+  }
+
+  const UPLOAD_TTL_MS = 10 * 60 * 1000;
+  const UPLOAD_MAX_BYTES = 8 * 1024 * 1024;   // the desk's own attachment ceiling (attachments.js MAX_BYTES)
+  const UPLOADS_PER_DEVICE = 6;
+  const SAVED_PER_DEVICE = 40;
+  const PHONE_PICTURE = /^image\/(png|jpeg|gif|webp)$/;   // the picture types a model can see (attachments.js IMAGE_MIME)
+  function dropStaleUploads() {
+    const t = now();
+    for (const [k, u] of uploads) if (t - u.at > UPLOAD_TTL_MS) uploads.delete(k);
+  }
+  async function attach(o) {
+    if (typeof d.saveAttachment !== 'function') return { ok: false, error: 'this station cannot take pictures from a phone yet' };
+    const deviceId = String(o.deviceId || '');
+    if (!deviceId) return { ok: false, error: 'unknown device' };
+    if (!agentsList().some(a => a.agentId === o.agentId)) return { ok: false, error: 'there is no agent called ' + o.agentId + ' on this station' };
+    const mime = String(o.mime || '').toLowerCase();
+    if (!PHONE_PICTURE.test(mime)) return { ok: false, error: 'only pictures (PNG, JPEG, GIF or WebP) can be sent from the phone' };
+    dropStaleUploads();
+    const key = deviceId + '|' + o.upload;
+    let u = uploads.get(key);
+    if (o.part === 0) {
+      uploads.delete(key);
+      let open = 0;
+      for (const k of uploads.keys()) if (k.startsWith(deviceId + '|')) open++;
+      if (open >= UPLOADS_PER_DEVICE) return { ok: false, error: 'too many pictures are still arriving from this phone — wait for them, then try again' };
+      u = { agentId: o.agentId, mime, name: String(o.name || '').trim() || 'photo', parts: [], bytes: 0, at: now() };
+      uploads.set(key, u);
+    }
+    if (!u || u.agentId !== o.agentId || u.mime !== mime) return { ok: false, error: 'that picture upload was lost — attach it again' };
+    if (o.part !== u.parts.length) { uploads.delete(key); return { ok: false, error: 'a part of that picture went missing — attach it again' }; }
+    const buf = Buffer.from(String(o.data || ''), 'base64');
+    u.bytes += buf.length;
+    if (u.bytes > UPLOAD_MAX_BYTES) { uploads.delete(key); return { ok: false, error: 'that picture is too large (8 MB at most)' }; }
+    u.parts.push(buf); u.at = now();
+    if (!o.last) return { received: u.bytes };
+    uploads.delete(key);
+    let r;
+    try { r = await d.saveAttachment(o.agentId, u.name, 'data:' + mime + ';base64,' + Buffer.concat(u.parts).toString('base64')); }
+    catch (e) { note('remote.host.attach', e); r = null; }
+    if (!r || !r.ok) return { ok: false, error: 'the station could not save that picture' + (r && r.error ? ' (' + clip(r.error, 80) + ')' : '') };
+    const ref = { id: r.id, name: r.name, path: r.path, mediaType: r.mediaType, kind: r.kind };
+    let mine = saved.get(deviceId);
+    if (!mine) { mine = new Map(); saved.set(deviceId, mine); }
+    mine.set(ref.path, { agentId: o.agentId, ref });
+    while (mine.size > SAVED_PER_DEVICE) mine.delete(mine.keys().next().value);
+    return Object.assign({ size: Number(r.size) || u.bytes }, ref);
   }
 
   async function stop(o) {
@@ -357,18 +428,30 @@ function makeRemoteHost(d) {
      path), or a file outside it only when one of that agent's runs or deliverables recorded it (the file chips the
      phone was given). A free-form absolute path is refused even under a folder the agents may use at the desk. */
   const isAbsPath = (p) => /^([A-Za-z]:|[\\/])/.test(String(p || ''));
+  /* ONE SPELLING OF A SHOWN PATH: a run in a project folder records its files as the agent wrote them (often relative to that
+     folder, with either slash), and the phone asks for the folder joined to that path (a file row's root + path). Both sides are
+     resolved to one absolute form (case-folded on Windows) before they are compared, so a project run's picture opens on the
+     phone. It widens nothing: only a file one of that agent's runs or deliverables recorded is ever matched. */
+  const pathKey = (p) => { const r = nodePath.resolve(String(p)); return process.platform === 'win32' ? r.toLowerCase() : r; };
   async function shownPaths(agentId) {
     const set = new Set();
+    const add = (p, root) => {
+      const s = String(p == null ? '' : p).slice(0, 4096);
+      if (!s) return;
+      set.add(s);
+      if (isAbsPath(s)) set.add(pathKey(s));
+      else if (root && isAbsPath(root)) set.add(pathKey(nodePath.join(String(root), s)));
+    };
     let rows = [];
     try { rows = (d.runHistory && d.runHistory(300)) || []; } catch (e) { note('remote.host.shownRuns', e); rows = []; }
     for (const r of rows) {
       if (!r || r.agentId !== agentId) continue;
-      for (const a of Array.isArray(r.artifacts) ? r.artifacts : []) if (a && a.path) set.add(String(a.path).slice(0, 300));
-      if (r.deliverable && r.deliverable.main) set.add(String(r.deliverable.main).slice(0, 300));
+      for (const a of Array.isArray(r.artifacts) ? r.artifacts : []) if (a && a.path) add(a.path, r.projectRoot);
+      if (r.deliverable && r.deliverable.main) add(r.deliverable.main, r.projectRoot);
     }
     let dl = [];
     try { dl = (await d.deliverables()) || []; } catch (e) { note('remote.host.shownDeliverables', e); dl = []; }
-    for (const r of dl) if (r && r.agentId === agentId) for (const f of Array.isArray(r.files) ? r.files : []) if (f && f.path) set.add(String(f.path));
+    for (const r of dl) if (r && r.agentId === agentId) for (const f of Array.isArray(r.files) ? r.files : []) if (f && f.path) add(f.path, r.projectRoot || r.root);
     return set;
   }
   function phoneAsksFirst(deviceId) {
@@ -377,7 +460,10 @@ function makeRemoteHost(d) {
   }
   async function fetchFile(o) {
     if (!agentsList().some(a => a.agentId === o.agentId)) return { ok: false, error: 'unknown file' };   // never make a folder for a made-up agent
-    if (isAbsPath(o.path) && !(await shownPaths(o.agentId)).has(String(o.path))) return { ok: false, error: 'unknown file' };
+    if (isAbsPath(o.path)) {
+      const shown = await shownPaths(o.agentId);
+      if (!shown.has(String(o.path)) && !shown.has(pathKey(o.path))) return { ok: false, error: 'unknown file' };
+    }
     return d.readFile(o.agentId, o.path, o.offset, o.length);
   }
 
@@ -427,6 +513,8 @@ function makeRemoteHost(d) {
     if (!id) return 0;
     let n = 0;
     for (const r of remoteRuns.values()) if (r.deviceId === id) { try { r.ac.abort(); n += 1; } catch (e) { note('remote.host.stopDevice', e); } }
+    saved.delete(id);
+    for (const k of [...uploads.keys()]) if (k.startsWith(id + '|')) uploads.delete(k);
     return n;
   }
 
@@ -508,7 +596,7 @@ function makeRemoteHost(d) {
 
   function liveRemoteRuns() { return Array.from(remoteRuns, ([runId, r]) => ({ runId, agentId: r.agentId, startedAt: r.startedAt, source: 'remote' })); }
 
-  return { status, threads, thread, send, stop, stopDevice, files, fetchFile, routines, setRoutine, view, portrait, sprite, activity, liveRemoteRuns, recentRuns, _remoteRuns: remoteRuns };
+  return { status, threads, thread, seesStream, send, attach, stop, stopDevice, files, fetchFile, routines, setRoutine, view, portrait, sprite, activity, liveRemoteRuns, recentRuns, _remoteRuns: remoteRuns };
 }
 
 module.exports = { makeRemoteHost };

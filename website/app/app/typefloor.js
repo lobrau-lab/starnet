@@ -59,15 +59,31 @@
   // is it rendered at all? (display:none on it or an ancestor = no box, and no cached style to read)
   const rendered = el => typeof el.checkVisibility !== 'function' || el.checkVisibility();
 
-  /* every candidate in a subtree: the elements that paint words of their own and have not been read yet */
-  function collect(root, into) {
-    if (!root || typeof root.querySelectorAll !== 'function') return into;
-    for (const el of [root].concat(Array.from(root.querySelectorAll('*')))) {
-      if (!el || el.nodeType !== 1 || into.has(el) || (el.hasAttribute(ATTR) && el.hasAttribute(CAPS)) || !ownsWords(el) || hidden(el)) continue;
-      into.add(el);
+  /* every candidate in a subtree: walk recursively, pruning SKIP_TAG, aria-hidden, and hidden containers
+     (so an 8,800-node window puts ~8 hidden pane roots into `later` instead of 7,000 descendants). */
+  function collect(root, into, later) {
+    if (!root || root.nodeType !== 1) return into;
+    if (hidden(root)) return into;
+    const stack = [root];
+    while (stack.length) {
+      const el = stack.pop();
+      if (!el || el.nodeType !== 1) continue;
+      if (SKIP_TAG.test(el.tagName || '')) continue;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
+      if (later && !rendered(el)) { later.add(el); continue; }
+      if (!into.has(el) && !(el.hasAttribute(ATTR) && el.hasAttribute(CAPS)) && ownsWords(el)) into.add(el);
+      const kids = el.children;
+      if (kids && kids.length) {
+        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      } else if (el.childNodes && el.childNodes.length) {
+        for (let i = el.childNodes.length - 1; i >= 0; i--) { const c = el.childNodes[i]; if (c && c.nodeType === 1) stack.push(c); }
+      }
     }
     return into;
   }
+  /* does this box paint a surface of its own: a fill (colour or image) or a shadow? Read off the style already in hand. */
+  const clearPaint = v => !v || v === 'none' || v === 'transparent' || /,\s*0\)$/.test(v);
+  const paintsBox = cs => !clearPaint(cs.backgroundImage) || !clearPaint(cs.backgroundColor) || !clearPaint(cs.boxShadow);
   /* read every candidate's size, THEN mark the ones under the floor (all reads before any write, so a batch costs one
      style recalculation however many elements it holds) */
   function measure(els, w, later) {
@@ -84,8 +100,11 @@
       if (!el.hasAttribute(CAPS) && cs.textTransform === 'uppercase' && Math.max(size, floor) <= floor + 0.5) {
         caps.push([el, KEYISH.test(el.tagName) || el.getAttribute('role') === 'button' || KEY_CLASS.test(String(el.className || '')) ? 'key' : 'label']);
       }
-      // a text its own box cuts with "…" fades instead: a line clamp that is in force, or a one-line ellipsis
-      if (!el.hasAttribute(CUT)) {
+      // a text its own box cuts with "…" fades instead: a line clamp that is in force, or a one-line ellipsis.
+      // NEVER a box that paints itself (a key, a tab, a chip, a lit row: a fill or a shadow): the fade is a mask over the
+      // WHOLE box, so it erased the right end of the paint with the text. Andrew 11-30, on the QUEST LOG tab bar: "clearly
+      // distorted" (each cap smeared out at its right end the moment its box overflowed by a fraction of a pixel).
+      if (!el.hasAttribute(CUT) && !paintsBox(cs)) {
         // (Chrome now computes a clamped -webkit-box as flow-root, so the clamp itself, on a clipping box, is the test)
         const lines = parseInt(cs.webkitLineClamp, 10);
         if (lines > 0 && /hidden|clip/.test(cs.overflowY)) cut.push([el, 'clamp', lines]);
@@ -102,7 +121,7 @@
   function pass(root, view, later) {
     const w = viewOf(view);
     if (!root || !w || typeof w.getComputedStyle !== 'function' || typeof root.querySelectorAll !== 'function') return 0;
-    return measure(collect(root, new Set()), w, later);
+    return measure(collect(root, new Set(), later), w, later);
   }
   /* read a subtree again from scratch: its floor and caps marks off, one read, the marks back where they belong — all in
      one task, so nothing paints small in between. For a window that changed size: its own narrow rules (container
@@ -139,7 +158,7 @@
         }
         if (r.type === 'childList') {
           for (const n of r.addedNodes) {
-            if (n.nodeType === 1) { if (n.isConnected !== false) { collect(n, els); if (sized) sized.add(n); } }
+            if (n.nodeType === 1) { if (n.isConnected !== false) { collect(n, els, later); if (sized) sized.add(n); } }
             else if (n.nodeType === 3 && r.target.nodeType === 1 && ownsWords(r.target) && !hidden(r.target)) els.add(r.target);
           }
           if (r.removedNodes && r.removedNodes.length) gone = true;
@@ -147,12 +166,11 @@
         } else if (r.type === 'attributes' && r.target.nodeType === 1 && (!r.attributeName || r.attributeName === 'class') && (r.target.hasAttribute(ATTR) || r.target.hasAttribute(CAPS) || r.target.hasAttribute(CUT))) again.push(r.target);
       }
       for (const t of again) { t.removeAttribute(ATTR); t.removeAttribute(CAPS); t.removeAttribute(CUT); els.add(t); }
-      // a set-aside text that is (or sits under, or beside) an element whose class / hidden / open / style changed may
-      // just have been revealed: offer it again (measure sets it aside once more if it is still not rendered). A text
-      // removed from the page (a repaint, a closed window) is let go.
-      if (later.size && (moved.size || gone)) for (const el of later) {
+      // a set-aside container or text whose class / hidden / open / style (or ancestor) changed may
+      // just have been revealed: re-collect it (putting still-hidden subtrees back in `later`).
+      if (later.size && (moved.size || gone)) for (const el of Array.from(later)) {
         if (el.isConnected === false) { later.delete(el); continue; }
-        if (moved.size) for (let a = el; a; a = a.parentElement || a.parent) if (moved.has(a)) { later.delete(el); els.add(el); break; }
+        if (moved.size) for (let a = el; a; a = a.parentElement || a.parent) if (moved.has(a)) { later.delete(el); collect(el, els, later); break; }
       }
       if (els.size) measure(els, w, later);
     });

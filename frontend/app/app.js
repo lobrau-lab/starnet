@@ -27,13 +27,10 @@ const App = (() => {
   // before Chat/StationUI finish mounting, and their independent timers used to expose an impossible
   // mixture during reload: unreachable + STANDBY + ONLINE + "COMMS online". Hold every idle claim at
   // CONNECTING until the bridge itself proves OPEN; a sustained failure then converges to one DOWN state.
-  let bridgeAuthorityTimer = null;
-  let bridgeAuthorityObserver = null;
+  let bridgeAuthorityTimer = null, bridgeAuthorityObserver = null, bridgeObservedEmpty = null;
   function bridgeAuthorityProven() {
-    try {
-      const ls = (typeof World !== 'undefined' && World.linkState) ? World.linkState() : null;
-      return !!(ls && ls.bridged && !ls.paused && !ls.down);
-    } catch (_) { return false; }
+    try { const ls = (typeof World !== 'undefined' && World.linkState) ? World.linkState() : null; return !!(ls && ls.bridged && !ls.paused && !ls.down); }
+    catch (_) { return false; }
   }
   function paintBridgeConnecting() {
     const chat = el('chat-status');
@@ -41,38 +38,42 @@ const App = (() => {
     const pill = el('status-pill');
     if (pill) { if (pill.textContent !== 'CONNECTING') pill.textContent = 'CONNECTING'; if (pill.className !== 'standby') pill.className = 'standby'; }
     const empty = document.querySelector('.cmsg-empty-line');
-    if (empty && empty.textContent !== 'COMMS connecting…') empty.textContent = 'COMMS connecting…';
+    if (empty) {
+      if (empty.textContent !== 'COMMS connecting…') empty.textContent = 'COMMS connecting…';
+      if (bridgeAuthorityObserver && bridgeObservedEmpty && !bridgeObservedEmpty.has(empty)) { bridgeObservedEmpty.add(empty); try { bridgeAuthorityObserver.observe(empty, { childList: true, characterData: true }); } catch (_) {} }
+    }
     const sig = el('sig'), bars = sig && sig.querySelector('b');
     if (sig && bars) { sig.classList.remove('down'); sig.classList.add('standby'); if (sig.childNodes[0].nodeValue !== 'CONNECTING ') sig.childNodes[0].nodeValue = 'CONNECTING '; if (bars.textContent !== '▃▃▃▃') bars.textContent = '▃▃▃▃'; }
-    // Do not let our own corrective mutations recursively re-enter the observer and starve the
-    // EventSource/timers that are supposed to earn authority.
-    if (bridgeAuthorityObserver) bridgeAuthorityObserver.takeRecords();
+    if (bridgeAuthorityObserver) bridgeAuthorityObserver.takeRecords();   // don't re-enter on our own corrective paint
   }
   function paintBridgeUnavailable() {
-    const chat = el('chat-status');
+    const chat = el('chat-status'), pill = el('status-pill'), empty = document.querySelector('.cmsg-empty-line'), sig = el('sig'), bars = sig && sig.querySelector('b');
     if (chat) { chat.textContent = 'station unreachable'; chat.className = 'status-down'; }
-    const pill = el('status-pill');
     if (pill) { pill.textContent = 'LINK DOWN'; pill.className = 'down'; }
-    const empty = document.querySelector('.cmsg-empty-line');
     if (empty) empty.textContent = 'COMMS unavailable — reconnecting to the station.';
-    const sig = el('sig'), bars = sig && sig.querySelector('b');
     if (sig && bars) { sig.classList.remove('standby'); sig.classList.add('down'); sig.childNodes[0].nodeValue = 'LINK DOWN '; bars.textContent = '▁▁▁▁'; }
   }
   function beginBridgeAuthorityGate() {
     if (bridgeAuthorityTimer) clearTimeout(bridgeAuthorityTimer);
     if (bridgeAuthorityObserver) { bridgeAuthorityObserver.disconnect(); bridgeAuthorityObserver = null; }
+    bridgeObservedEmpty = null;
     const beganAt = Date.now();
-    // StationUI and Topbar have independent repaint cadences. During the gate, synchronously fold any
-    // attempted status mutation back into CONNECTING before the browser paints a contradictory frame.
+    // Observe only the four status anchors (never the whole #screen-game subtree).
     if (typeof MutationObserver !== 'undefined') {
       bridgeAuthorityObserver = new MutationObserver(() => { if (bridgeAuthorityTimer && !bridgeAuthorityProven()) paintBridgeConnecting(); });
-      const game = el('screen-game');
-      if (game) bridgeAuthorityObserver.observe(game, { subtree: true, childList: true, characterData: true, attributes: true });
+      bridgeObservedEmpty = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
+      const opts = { childList: true, characterData: true, attributes: true, attributeFilter: ['class'] };
+      for (const n of [el('chat-status'), el('status-pill')]) if (n) bridgeAuthorityObserver.observe(n, opts);
+      const sig = el('sig'), chatLog = el('chat-log'), empty = document.querySelector('.cmsg-empty-line');
+      if (sig) bridgeAuthorityObserver.observe(sig, Object.assign({ subtree: true }, opts));
+      if (chatLog) bridgeAuthorityObserver.observe(chatLog, { childList: true });
+      if (empty) { if (bridgeObservedEmpty) bridgeObservedEmpty.add(empty); bridgeAuthorityObserver.observe(empty, { childList: true, characterData: true }); }
     }
     const check = () => {
       if (bridgeAuthorityProven()) {
         bridgeAuthorityTimer = null;
         if (bridgeAuthorityObserver) { bridgeAuthorityObserver.disconnect(); bridgeAuthorityObserver = null; }
+        bridgeObservedEmpty = null;
         try { if (typeof Topbar !== 'undefined' && Topbar._paintSig) Topbar._paintSig(); } catch (_) {}
         if (typeof Chat !== 'undefined' && Chat.status && !(Chat.isBusy && Chat.isBusy())) Chat.status('online');
         const pill = el('status-pill'); if (pill) { pill.textContent = 'ONLINE'; pill.className = ''; }
@@ -80,9 +81,7 @@ const App = (() => {
         if (empty && agent) empty.textContent = 'What would you like to work on?';
         return;
       }
-      // EventSource.CONNECTING is not a fault. Only call the link unavailable after it has failed to
-      // earn authority for a full retry window; until then every surface stays on the same neutral word.
-      if ((Date.now() - beganAt) >= 12000) { bridgeAuthorityTimer = null; if (bridgeAuthorityObserver) { bridgeAuthorityObserver.disconnect(); bridgeAuthorityObserver = null; } paintBridgeUnavailable(); return; }
+      if ((Date.now() - beganAt) >= 12000) { bridgeAuthorityTimer = null; if (bridgeAuthorityObserver) { bridgeAuthorityObserver.disconnect(); bridgeAuthorityObserver = null; } bridgeObservedEmpty = null; paintBridgeUnavailable(); return; }
       paintBridgeConnecting();
       bridgeAuthorityTimer = setTimeout(check, 100);
     };
@@ -744,6 +743,7 @@ const App = (() => {
      builder / dossier read. focusAgent(id) repoints COMMS + the run identity at one crew member — the
      focus follows whichever workstream is active (switchWorkstream calls it with the stream's agentId). */
   function liveAgents() { return [...agents.values()]; }
+  function reorderCrew(ids) { if (typeof CrewOrder === 'undefined' || !CrewOrder.reorder(agents, ids)) return false; persist(); pushRoster(); if (typeof StationUI !== 'undefined' && StationUI.setRoster) StationUI.setRoster(liveAgents()); renderRail(); return true; }   // CREW ORDER (crew-order.js): the CREW drag lays the registry out in the Commander's order; save, sidecar roster, COMMS rail follow
   // Canvas bodies carry stable agent ids, while the dossier owns a roster index. Resolve at click time from
   // the same live registry StationUI receives so a summoned specialist opens its own record without changing
   // COMMS focus. Unknown/stale bodies fail closed instead of silently opening the Overseer.
@@ -1068,6 +1068,7 @@ const App = (() => {
       agents.set(a.id, a);
       registerAgent(a.id, a.color);   // sprite tint shim
     }
+    if (typeof CrewOrder !== 'undefined') CrewOrder.laySaved(agents, savedAgents);   // CREW ORDER: the saved roster order, the hero included
   }
 
   /* ---------- THE RECRUITMENT BAY (in-game) ----------
@@ -1913,7 +1914,7 @@ const App = (() => {
   async function sealSweepTick() {
     if (sweepTicking || typeof Workstreams === 'undefined' || !Workstreams.sealCandidates || typeof Chat === 'undefined' || !Chat.sealRows) return false;
     const live = () => typeof Channels !== 'undefined' && Channels.anyBusy && Channels.anyBusy();
-    if (live() || Date.now() < sweepPausedUntil) return false;
+    if ((live() && !(typeof CloudSave !== 'undefined' && CloudSave.savePressure && CloudSave.savePressure())) || Date.now() < sweepPausedUntil) return false;   // GH #207: under save pressure (cloudsave.js pressureOf) it runs while runs are live
     const batch = Workstreams.sealCandidates({ maxIds: SWEEP_IDS, maxStreams: SWEEP_STREAMS });
     if (!batch.length) return false;
     sweepTicking = true;
@@ -2065,7 +2066,8 @@ const App = (() => {
     openrouter: ['gpt-5.5', 'anthropic/claude-sonnet-4.6', 'anthropic/claude-opus-4.8', 'openai/gpt-5', 'google/gemini-2.5-pro'],
     // #93: STARNET MANAGED's catalog is the routed vendor/model lineup — a bare 'gpt-5.5' (the openrouter row it used
     // to borrow) is "not in the catalog" there and the dock cleared it. Its own list saves a catalog-shaped id.
-    starnet: ['openai/gpt-5.5', 'anthropic/claude-sonnet-4.6', 'anthropic/claude-opus-4.8', 'openai/gpt-5', 'google/gemini-2.5-pro']
+    // 2026-11-30: the current generation, each id read off the live catalog that day ([0] = MODEL_PICKS.starnet[0]).
+    starnet: ['anthropic/claude-sonnet-5.5', 'anthropic/claude-opus-5.5', 'deepseek/deepseek-v4.1-flash']
   });
   // The genesis model catalog for the ACTIVE provider — {id, name, pricing, context_length, fallback?} items
   // feeding the themed #model-pop popover (which replaced the native <datalist>). genesisOffline flags a
@@ -2073,6 +2075,11 @@ const App = (() => {
   // (mirrors ModelDock's E4 honesty). Harness.listModels() populates the price/context map priceOf reads.
   let genesisModels = [];
   let genesisOffline = false;
+  // The model id loadModels itself put in an empty field ('' = none, or the Commander has since picked their own). A
+  // default nobody touched is still a default, so a later load may replace it with the pick that load arrives at: a
+  // Commander clicks the STARNET card BEFORE the station is linked, the field is filled from the list written into this
+  // build, and the link then brings the live catalog and the cloud's tier list (see modelPicksFor).
+  let genesisAutoFill = '';
   /* Why this page's keyed /api calls are refused, in one short phrase ('' = they are not, as far as the page knows).
      A page the station KEPT its key from (Harness.tokenWithheld: it could not prove this browser runs as the owner's OS
      user, sidecar/peerowner.js) is checked FIRST: it is not a restarted station (review threads-backend-05 /
@@ -2100,13 +2107,22 @@ const App = (() => {
     const p = normalizeProviderId(provider || pickedProvider);
     const countEl = el('model-count'), inp = el('in-model');
     el('model-hint').textContent = 'loading model catalog…';
-    const list = await Harness.listModels(p);
+    // StarNet credit's picks are read from the cloud's tier list (modelPicksFor). It is asked for BESIDE the catalog and
+    // read after it: the sidecar answers within its own 4s bound and never errors, so it cannot strand the catalog.
+    const tiersAsked = p === 'starnet' ? loadGenesisTiers() : null;
+    const typedKey = p === 'custom' && el('in-key') ? el('in-key').value : ''; // GH #208: an endpoint can require its key for /models
+    const list = await Harness.listModels(p, typedKey ? { key: typedKey } : undefined);
+    const tiers = tiersAsked ? await tiersAsked : null;
     if (p !== normalizeProviderId(pickedProvider)) return;
     // DEFAULT = the curated MODEL_PICKS[provider][0] — NOT the alphabetical regex hit the old code used (which
     // drifted onto stale slugs while the right answer sat one inch below in the picks). defaultModelFor() covers
     // providers without a curated pick (custom / ollama). The picks are read through modelPicksFor: OpenRouter's first
-    // one follows the catalog that was just loaded (W3.11), every other provider's are the curated list as written.
-    const picks = modelPicksFor(p, list);
+    // one follows the catalog that was just loaded (W3.11), StarNet credit's follow the cloud's tier list, every other
+    // provider's are the curated list as written.
+    const picks = modelPicksFor(p, list, tiers);
+    // an empty field, or one still holding the default an earlier load filled (genesisAutoFill): never a model the
+    // Commander picked, typed or saved
+    const fillable = !inp.value || inp.value === genesisAutoFill;
     let defId = (picks[0] && picks[0].id) || defaultModelFor(p);
     // A LOCAL catalog is exactly what is installed. The seed slug ('llama3.1') is only a name Ollama resolves if that
     // exact tag was pulled; prefilling it over a machine that has only qwen3:8b woke the agent on a model that does not
@@ -2115,10 +2131,15 @@ const App = (() => {
       const usable = list.find(m => m && m.supportsTools !== false) || list[0];
       if (usable && usable.id) defId = usable.id;
     }
+    // A CUSTOM endpoint's live catalog is likewise exactly what it serves (GH #208: Hermes Agent lists only hermes-agent).
+    if (p === 'custom' && list.length && !list.some(m => m && m.fallback !== true && m.id === defId)) {
+      const served = list.find(m => m && m.fallback !== true && m.supportsTools !== false) || list.find(m => m && m.fallback !== true);
+      if (served && served.id) defId = served.id;
+    }
     if (list.length) {
       genesisModels = list; genesisOffline = false;
       countEl.textContent = '(' + list.length + ' in catalog)';
-      if (!inp.value) inp.value = defId;   // DEFAULT-FILL so a first ⏼ WAKE never bounces on an empty model (matches the Codex path)
+      if (fillable) inp.value = genesisAutoFill = defId;   // DEFAULT-FILL so a first ⏼ WAKE never bounces on an empty model (matches the Codex path)
       // Retire the "loading models…" placeholder once the catalog resolves — a default-filled field must not keep
       // asserting "loading" as its accessible name.
       inp.placeholder = 'search models — e.g. ' + defId;
@@ -2133,12 +2154,12 @@ const App = (() => {
       // catalog — say the one thing that fixes it.
       const refused = refusedPageLine();
       countEl.textContent = refused ? '(' + refused + ')' : '(catalog offline — type or pick a slug)';
-      if (!inp.value) inp.value = defId || FALLBACK[0];   // default-fill even offline so WAKE works; the Commander can overtype
+      if (fillable) inp.value = genesisAutoFill = defId || FALLBACK[0];   // default-fill even offline so WAKE works; the Commander can overtype
       inp.placeholder = 'type a model slug — e.g. ' + (defId || 'gpt-5.5');
     }
     // the chip row was drawn before this catalog arrived: draw it from the picks the field was just filled from (an
     // offline catalog is an empty list here, so the row is the curated picks as written)
-    buildModelPicks(list);
+    buildModelPicks(list, tiers);
     if (el('model-pop') && !el('model-pop').hidden) renderModelPop();   // live-refresh an open popover after a provider switch
     // OLLAMA status = the catalog truth for this machine: a non-empty live list IS "ollama detected"; an empty one
     // reads "not detected yet" with the setup pointer — never a claim the sidecar didn't earn.
@@ -2161,11 +2182,12 @@ const App = (() => {
      its menu is discovered live per-account (loadCodexModels), so a static list there could mislead. */
   const MODEL_PICKS = Object.freeze({
     // #93: managed ids are vendor/model, like OpenRouter's; [0] is the default a fresh STARNET setup saves.
+    // This row is what shows when the cloud's tier list cannot be read (modelPicksFor): the list's own top picks as of
+    // 2026-11-30, named as the catalog names them. It was GPT-5.5 / Sonnet 4.6 / Opus 4.8 / Gemini 2.5 Pro.
     starnet: [
-      { label: 'GPT-5.5', id: 'openai/gpt-5.5', tag: '' },
-      { label: 'Sonnet 4.6', id: 'anthropic/claude-sonnet-4.6', tag: 'balanced' },
-      { label: 'Opus 4.8', id: 'anthropic/claude-opus-4.8', tag: 'deepest' },
-      { label: 'Gemini 2.5 Pro', id: 'google/gemini-2.5-pro', tag: '' }
+      { label: 'Claude Sonnet 5.5', id: 'anthropic/claude-sonnet-5.5', tag: '' },
+      { label: 'Claude Opus 5.5', id: 'anthropic/claude-opus-5.5', tag: '' },
+      { label: 'DeepSeek V4.1 Flash', id: 'deepseek/deepseek-v4.1-flash', tag: 'cheap' }
     ],
     openrouter: [
       { label: 'Opus 4.8', id: 'anthropic/claude-opus-4.8', tag: 'deepest' },
@@ -2230,8 +2252,51 @@ const App = (() => {
      always the model the field was filled with. `provider` is used as the caller has it, exactly as MODEL_PICKS was. */
   const OPENROUTER_DEEPEST_WAS = 'anthropic/claude-opus-4.8';
   const OPENROUTER_DEEPEST_NOW = Object.freeze({ label: 'Opus 5.5', id: 'anthropic/claude-opus-5.5', tag: 'deepest' });
-  function modelPicksFor(provider, catalog) {
+  /* STARNET CREDIT'S PICKS FOLLOW STARNET'S OWN TIER LIST (2026-11-30). Commanders on StarNet credits reported the app
+     "recommending really old models". It did: this row was a list written into the build (GPT-5.5, Sonnet 4.6, Opus 4.8,
+     Gemini 2.5 Pro), so it aged with every model release, and its first entry, the model a new Commander's empty field is
+     filled with, was one the cloud's own tier list ranks at the bottom. The cloud already publishes that list (GET
+     /api/model-tiers, the linked cloud's /v1/tierlist: the model picker's "S · agent" badges read it) and its ids are the
+     managed catalog's ids, so the row is READ from it: the first two S-tier picks of its "agent" board in the cloud's
+     order, then its first S-tier "cheap" pick. Three chips: four of the catalog's names wrap the row onto a second line,
+     and the list's own advice is to start on the first and move up only when a desk needs it; every other placement is
+     one search away in the list above the row. A pick is offered ONLY when the live catalog this page just loaded lists
+     that exact id (the cloud places a model before it launches), and it is named as that catalog names it. The
+     placements are the cloud's
+     opinion and none is invented here: no tier list (the cloud did not answer), no live catalog (a station that is not
+     linked yet, or the offline seed), or none of its S-tier agent picks listed, and the row is the one written above. */
+  const TIER_PICKS_AGENT_MAX = 2;
+  function tierPicksFrom(tiers, catalog) {
+    const boards = (tiers && tiers.ok !== false && Array.isArray(tiers.boards)) ? tiers.boards : [];
+    const live = new Map();
+    for (const m of (Array.isArray(catalog) ? catalog : [])) if (m && m.id && m.fallback !== true) live.set(String(m.id), m);
+    if (!boards.length || !live.size) return [];
+    const top = key => {
+      const b = boards.find(x => x && x.key === key);
+      const s = (b && Array.isArray(b.tiers)) ? b.tiers.find(t => t && String(t.tier).toUpperCase() === 'S') : null;
+      return ((s && Array.isArray(s.models)) ? s.models : []).filter(m => m && m.id && live.has(String(m.id)));
+    };
+    const pick = (m, board, tag) => {
+      const id = String(m.id), name = String(live.get(id).name || '');
+      // the catalog's name without its vendor prefix ("Anthropic: Claude Sonnet 5.5"); a row with no name of its own is its id's tail
+      const label = (name && name !== id) ? name.replace(/^[^:/]{1,40}:\s+/, '').trim() : '';
+      return { label: label || id.split('/').pop(), id, tag, note: 'S-tier ' + board + (m.note ? ': ' + String(m.note) : '') };
+    };
+    const agent = top('agent').slice(0, TIER_PICKS_AGENT_MAX).map(m => pick(m, 'agent', ''));
+    if (!agent.length) return [];
+    return agent.concat(top('cheap').filter(m => !agent.some(a => a.id === String(m.id))).slice(0, 1).map(m => pick(m, 'cheap', 'cheap')));
+  }
+  // The cloud's tier list for this screen: null when it cannot be read (the cloud did not answer, or the answer names
+  // no board). The sidecar keeps its own copy (10 min) and bounds the cloud call, so this is one cheap local request.
+  async function loadGenesisTiers() {
+    try {
+      const j = await Harness.api.get('/api/model-tiers', { timeoutMs: 6000 });
+      return (j && j.ok !== false && Array.isArray(j.boards) && j.boards.length) ? j : null;
+    } catch (_) { return null; }
+  }
+  function modelPicksFor(provider, catalog, tiers) {
     const picks = MODEL_PICKS[provider] || [];
+    if (provider === 'starnet') { const ranked = tierPicksFrom(tiers, catalog); return ranked.length ? ranked : picks; }
     if (provider !== 'openrouter' || !picks.length || picks[0].id !== OPENROUTER_DEEPEST_WAS) return picks;
     const listed = Array.isArray(catalog) && catalog.some(m => m && m.fallback !== true && m.id === OPENROUTER_DEEPEST_NOW.id);
     return listed ? [OPENROUTER_DEEPEST_NOW].concat(picks.slice(1)) : picks;
@@ -2246,8 +2311,8 @@ const App = (() => {
   // NOT cosmetic — it drives the REAL consent broker in the sidecar (full → bypass the gate; ask → prompt on any
   // mutation/network call), threaded through pushRoster → /api/roster. `np` is the nameplate readout.
   const APPROVAL = Object.freeze([
-    Object.freeze({ id: 'ask',  label: 'ASK FOR APPROVAL', icon: '✋', desc: 'stops to check with you before it writes, runs, or reaches out', np: 'asks for approval' }),
-    Object.freeze({ id: 'full', label: 'FULL POWER', icon: '⚡', desc: 'never asks; reaches the whole local computer unless its reach is TRUSTED PROJECT', np: 'full power' })
+    Object.freeze({ id: 'ask',  label: 'ASK FOR APPROVAL', icon: '◇', desc: 'stops to check with you before it writes, runs, or reaches out', np: 'asks for approval' }),
+    Object.freeze({ id: 'full', label: 'FULL POWER', icon: '◆', desc: 'never asks; reaches the whole local computer unless its reach is TRUSTED PROJECT', np: 'full power' })
   ]);
   const approvalById = id => APPROVAL.find(a => a.id === id) || APPROVAL[0];
   function applyTheme(t) {
@@ -2308,16 +2373,18 @@ const App = (() => {
   }
 
   // catalog: the live catalog loadModels just loaded for the picked provider (none on the first draw, before it arrives)
-  function buildModelPicks(catalog) {
+  // tiers: the cloud's tier list loadModels read beside it (StarNet credit only; none on the first draw)
+  function buildModelPicks(catalog, tiers) {
     const wrap = el('model-picks'); if (!wrap) return;
     wrap.innerHTML = '';
     if (isOAuthProviderId(pickedProvider)) return;   // discovered live per account; no static menu
-    modelPicksFor(pickedProvider, catalog).forEach(m => {
+    modelPicksFor(pickedProvider, catalog, tiers).forEach(m => {
       const b = document.createElement('button'); b.type = 'button';
-      b.className = 'mp-chip'; b.dataset.id = m.id; b.title = m.id;
+      // a pick read from the cloud's tier list says where the cloud placed it and why (the dock's row tip, same words)
+      b.className = 'mp-chip'; b.dataset.id = m.id; b.title = m.note ? m.id + ' · ' + m.note : m.id;
       b.appendChild(document.createTextNode(m.label));
       if (m.tag) { const t = document.createElement('b'); t.textContent = ' · ' + m.tag; b.appendChild(t); }
-      b.onclick = () => { el('in-model').value = m.id; SFX.click(); updateHint(); window.OverseerSetup?.modelPicked(); };
+      b.onclick = () => { genesisAutoFill = ''; el('in-model').value = m.id; SFX.click(); updateHint(); window.OverseerSetup?.modelPicked(); };
       wrap.appendChild(b);
     });
     syncModelPicks();
@@ -2387,7 +2454,7 @@ const App = (() => {
     if (modelPopReposition) { window.removeEventListener('scroll', modelPopReposition, true); window.removeEventListener('resize', modelPopReposition); modelPopReposition = null; }
   }
   function setModelPopIdx(i) { modelPopIdx = i; modelPopRows.forEach((r, k) => r.el.classList.toggle('hi', k === i)); const cur = modelPopRows[i]; if (cur) cur.el.scrollIntoView({ block: 'nearest' }); }
-  function pickModelFromPop(id) { const inp = el('in-model'); inp.value = id; closeModelPop(); SFX.click(); updateHint(); if (window.OverseerSetup?.modelPicked()) return; inp.focus(); }
+  function pickModelFromPop(id) { const inp = el('in-model'); genesisAutoFill = ''; inp.value = id; closeModelPop(); SFX.click(); updateHint(); if (window.OverseerSetup?.modelPicked()) return; inp.focus(); }
   function renderModelPop() {
     const pop = el('model-pop'); if (!pop) return;
     const cur = el('in-model').value.trim();   // the committed selection (drives the highlighted ✓ row)
@@ -2430,7 +2497,7 @@ const App = (() => {
   // when the popover is open; with the popover closed, Enter still commits WAKE (the field's original behavior).
   function wireModelField() {
     const inp = el('in-model'); if (!inp) return;
-    inp.oninput = () => { modelPopQ = inp.value.trim(); openModelPop(); updateHint(); };
+    inp.oninput = () => { genesisAutoFill = ''; modelPopQ = inp.value.trim(); openModelPop(); updateHint(); };
     inp.onfocus = () => { if (!inp.readOnly) { modelPopQ = ''; openModelPop(); } };   // fresh focus browses the whole catalog
     inp.onblur = () => setTimeout(() => { if (document.activeElement !== inp && !el('ov-model-dialog')?.open) closeModelPop(); }, 130);
     inp.onkeydown = e => {
@@ -2527,6 +2594,8 @@ const App = (() => {
     if (keyInput) {
       keyInput.value = Harness.getKey ? Harness.getKey(pickedProvider) : '';
       keyInput.placeholder = providerKeyPlaceholder(pickedProvider, configured && !keyInput.value);
+      // GH #208: a CUSTOM key typed AFTER its URL re-lists the endpoint with that key (the URL's own change listed it without)
+      keyInput.onchange = () => { if (pickedProvider === 'custom' && Harness.getBaseUrl && Harness.getBaseUrl('custom')) loadModels('custom'); };
     }
     if (baseBlock) baseBlock.classList.toggle('hidden', !providerNeedsBaseUrl(pickedProvider));
     if (baseInput) {
@@ -2603,8 +2672,10 @@ const App = (() => {
   // GET /api/auth/codex/status -> reflect connected/not into the sign-in block (never touches the tokens).
   async function refreshCodexStatus() {
     const statusEl = el('codex-status'), signinBtn = el('btn-codex-signin'), logoutBtn = el('btn-codex-logout');
-    let j = { connected: false };
-    try { const r = await fetch('/api/auth/codex/status'); j = await r.json(); } catch (_) {}
+    // a FAILED read is unknown, never "disconnected": keep the last-known state + paint, ask again with backoff (§1.6)
+    const j = await AuthStatusRead.get('/api/auth/codex/status');
+    if (!j) { AuthStatusRead.retryLater('genesis:codex', refreshCodexStatus); return; }
+    AuthStatusRead.ok('genesis:codex');
     codexConnected = !!j.connected;
     oauthConnected.codex = codexConnected;   // the generic wake gate reads the map; codex keeps its literal too
     // keep Harness.configured('codex') truthful the moment sign-in state is known (codex is NOT a keychain
@@ -2732,8 +2803,10 @@ const App = (() => {
   // the awakening see a live brain the moment sign-in state is known (same law as the codex fix, 2026-07-19).
   async function refreshOAuthGenesisStatus(pid) {
     const c = OAUTH_GENESIS[pid]; if (!c || pid === 'codex') return refreshCodexStatus();
-    let j = { connected: false };
-    try { const r = await fetch('/api/auth/' + pid + '/status'); j = await r.json(); } catch (_) {}
+    // a FAILED read is unknown, never "disconnected": keep the last-known state + paint, ask again with backoff (§1.6)
+    const j = await AuthStatusRead.get('/api/auth/' + pid + '/status');
+    if (!j) { AuthStatusRead.retryLater('genesis:' + pid, () => refreshOAuthGenesisStatus(pid)); return; }
+    AuthStatusRead.ok('genesis:' + pid);
     oauthConnected[pid] = !!j.connected;
     if (typeof Harness !== 'undefined' && Harness.setDesktopConfigured) Harness.setDesktopConfigured(pid, oauthConnected[pid]);
     if (pid === 'kimi' && j.region && typeof KimiRegion !== 'undefined') KimiRegion.noteSignedIn(j.region);   // #70: default the next sign-in to the stored one's region
@@ -3315,6 +3388,7 @@ const App = (() => {
       el('in-key').placeholder = '•••••••• stored in keychain — leave blank to keep';
     }
     // RESUME pre-fills the saved agent's model; a fresh screen carries the last-used model.
+    genesisAutoFill = '';   // a SAVED model, never a default this screen filled: no later catalog load may replace it
     el('in-model').value = recovery ? (savedAgent.model || Harness.getModel()) : Harness.getModel();
     if (prefillName) el('in-name').value = prefillName;
     // a fresh create screen carries no stale voice picks — reset the module-level state so fine-tune
@@ -3641,9 +3715,11 @@ const App = (() => {
       // a validation bounce (absent/edited key or model) releases the latch so the user can retry, and the RESUME banner
       // takes the station's answer this attempt read. An attempt a re-entry overtook leaves the screen to that re-entry
       // (it re-renders RESUME, re-arming WAKE, or enters): it never resets the button of a newer WAKE.
-      if (!entered && door.open()) { waking = false; wakeBtnBusy(false); paintResumeBanner(); }
+      // (an attempt that ends before its wire test keeps no draft: a later start must not restore a check that never ran)
+      if (!entered && door.open()) { clearWakeDraft(); waking = false; wakeBtnBusy(false); paintResumeBanner(); }
     } catch (e) {
       if (!door.open()) return;   // overtaken: the error belongs to a screen this attempt no longer owns
+      clearWakeDraft();
       waking = false; wakeBtnBusy(false);
       // #39: after a sidecar restart the refusal surfaced as "Failed to fetch", which reads like the user's own network.
       const refused = refusedPageLine();
@@ -3734,7 +3810,7 @@ const App = (() => {
     const chip = prov && Array.from(document.querySelectorAll('.provider-row .prov')).find(b => b.dataset.prov === prov);
     if (chip) { userPickedProvider = true; selectProviderUI(prov); }
     if (str(d.baseUrl, 2048) && el('in-base-url')) el('in-base-url').value = str(d.baseUrl, 2048);
-    if (str(d.model, 200) && el('in-model')) { el('in-model').value = str(d.model, 200); updateHint(); }
+    if (str(d.model, 200) && el('in-model')) { genesisAutoFill = ''; el('in-model').value = str(d.model, 200); updateHint(); }
     if (typeof OverseerSetup !== 'undefined') {
       if (OverseerSetup.showStep) OverseerSetup.showStep('brain', false);
       if (chip && OverseerSetup.beginConnection) OverseerSetup.beginConnection();
@@ -3788,6 +3864,9 @@ const App = (() => {
       }
       return false;
     }
+    // #181, from the attempt's first wait (wake-key-guard): a page that dies during the credit read, the endpoint save or the
+    // KEY check comes back to these choices too, not only one that dies during the wire test (never a key: saveWakeDraft)
+    if (!resumingSaved) saveWakeDraft(model, baseUrl);
     // Which credential the wire test is about to ride, in the Commander's words — the merged OPENAI card has
     // two doors (ChatGPT sign-in vs API key) and a dead-wire error that doesn't name the door sends people
     // re-signing-in to ChatGPT when the request never left on it.
@@ -3851,6 +3930,10 @@ const App = (() => {
       // Only fires when there genuinely was a stored key to lose (prefilledKey non-empty), the value actually
       // changed, and it hasn't already been confirmed this screen. An untouched pre-fill saves the same key
       // (a no-op replace) so it never trips; a blank field keeps the stored key (handled below) so it never trips.
+      // a key no HTTP header can carry (a typographic ’ — “ swapped in by a document or chat app) is named here, before any check
+      // or store: it reached the provider header and WAKE said "could not start — Cannot convert argument to a ByteString…"
+      const keyBad = key && Harness.keyCharProblem ? Harness.keyCharProblem(key) : '';
+      if (keyBad) { msg.className = 'msg bad'; msg.textContent = keyBad + ' Nothing was saved.'; return false; }
       if (prefilledKey && key && key !== prefilledKey && !keyOverwriteConfirmed) {
         keyOverwriteConfirmed = true;   // arm: this same WAKE press now goes through; a second press confirms
         msg.textContent = 'this replaces the key already stored on this station. press WAKE again to confirm — or restore the old key to keep it.';
@@ -3882,7 +3965,6 @@ const App = (() => {
     }
     wakeBtnBusy(true);
     msg.textContent = 'testing the wire — one real call to ' + model + '…';
-    if (!resumingSaved) saveWakeDraft(model, baseUrl);   // #181: a page that dies during the test comes back to these choices
     const wire = await preflightWire();
     clearWakeDraft();
     // ONE DOOR: RETRY / a restored backup re-entered while the wire was tested. That re-entry resumed the station or
@@ -3933,8 +4015,9 @@ const App = (() => {
       const s = resumingSaved; resumingSaved = null;
       // Resume with the provider that just passed preflight (OpenAI may resolve to Codex).
       s.prov = Harness.getProv();
-      s.agent.provider = s.prov;
-      s.agent.model = model;
+      s.agent.provider = s.prov; s.agent.model = model;   // …and the level this screen showed rides on the Overseer too (#4: model+provider+effort TOGETHER on the agent): left only in the per-provider slot, resumeInto put the save's older level back and the first agent switch cleared it to the provider default (12-05 user report: picked HIGH, ran low).
+      const shown = Harness.getReasoningEffort ? Harness.getReasoningEffort(s.prov) : '', effortWas = s.agent.reasoningEffort || null;
+      if (shown) { s.agent.reasoningEffort = s.reasoningEffort = shown; if (shown !== effortWas && typeof noteEffortSource === 'function') noteEffortSource(s.agent, 'pin', false); }
       resumeInto(s); return true;
     }
 
@@ -4098,7 +4181,8 @@ const App = (() => {
       });
       World.setOnDesk(o => DeskScreen.open(o.agentId));
     }
-    if (World.setOnBayAssign) World.setOnBayAssign(pid => { if (typeof Build !== 'undefined' && Build.openAssign) Build.openAssign(pid); });   // belt legibility: click an unbound BAY's "NO AGENT" nag → BUILD MODE opens straight into its agent picker
+    if (typeof FloorGear !== 'undefined') FloorGear.init();   // STATION GEAR: an empty desk, a bay or a machine answers a click with its own window
+    if (World.setOnBayAssign) World.setOnBayAssign(pid => { if (typeof FloorGear !== 'undefined') FloorGear.open(pid); else if (typeof Build !== 'undefined' && Build.openAssign) Build.openAssign(pid); });   // belt legibility: click an unbound BAY's "NO AGENT" nag → BUILD MODE opens straight into its agent picker
     if (World.setOnIntakeFeed) World.setOnIntakeFeed(() => { if (typeof StationUI !== 'undefined' && StationUI.openTerm) StationUI.openTerm('messaging'); });   // belt legibility: click a starved INTAKE's "NO FEED" nag → the CHANNELS panel (wire a real feed)
     if (World.setOnIntakeSample) World.setOnIntakeSample(o => { if (typeof Chat !== 'undefined' && Chat.sampleCard) Chat.sampleCard(o); });   // guided workflow Phase 4: click the INBOX on a COMPLETE line → the RUN-A-SAMPLE-JOB card (POST /api/routing/sample)
     if (opts.awaitingPurpose) World.beginAwakening();        // wake in darkness — the awakening lifts the room to first light (set BEFORE start so there's no flash of the lit room)
@@ -4903,12 +4987,11 @@ const App = (() => {
     const a = agents.get(w.agentId);                      // the live registry, same one the world reads
     return (a && a.name) ? a.name : (w.agentId || 'AGENT');
   }
-  // the row's agent line: a group shows its first two members by name and counts the rest ("ULTRON, CYPHER +3"); the
-  // count sits in its own span so a long pair of names ellipsizes without ever cutting off the +N
+  // a group row: its lead, then the first other member in the CREW order (Andrew 11-27), and a count of the rest in its own span ("ULTRON, CYPHER +3": the +N never ellipsizes)
   function railAgentLine(w) {
     const members = w.conversationMode === 'group' && typeof GroupChat !== 'undefined' && GroupChat.membersOf ? GroupChat.membersOf(w.id) : null;
     if (!members || members.length < 2) return U.esc(railAgentName(w));
-    const ids = [w.agentId].concat(members.filter(id => id !== w.agentId)).filter(id => members.includes(id));
+    const crewAt = [...agents.keys()], ids = [w.agentId].concat(members.filter(id => id !== w.agentId).sort((x, y) => (crewAt.indexOf(x) + 1 || 1e9) - (crewAt.indexOf(y) + 1 || 1e9))).filter(id => members.includes(id));   // inline: tests lift this alone
     const names = ids.slice(0, 2).map(id => { const m = agents.get(id); return (m && m.name) || id; }).join(', ');
     const more = ids.length - 2;
     return '<span class="ws-agent-names">' + U.esc(names) + '</span>' + (more > 0 ? '<span class="ws-agent-more">+' + more + '</span>' : '');
@@ -4919,7 +5002,7 @@ const App = (() => {
   function railAgentFaces(w) {
     const members = w.conversationMode === 'group' && typeof GroupChat !== 'undefined' && GroupChat.membersOf ? GroupChat.membersOf(w.id) : null;
     if (!members || members.length < 2 || typeof AgentPortraits === 'undefined' || !AgentPortraits.thumbHTML) return '';
-    const ids = [w.agentId].concat(members.filter(id => id !== w.agentId)).filter(id => members.includes(id)).slice(0, 3);
+    const crewAt = [...agents.keys()], ids = [w.agentId].concat(members.filter(id => id !== w.agentId).sort((x, y) => (crewAt.indexOf(x) + 1 || 1e9) - (crewAt.indexOf(y) + 1 || 1e9))).filter(id => members.includes(id)).slice(0, 3);   // the names line's order (railAgentLine)
     return '<span class="ws-faces" aria-hidden="true">' + ids.map(id => AgentPortraits.thumbHTML(agents.get(id) || null, 20, 24, 'ws-face')).join('') + '</span>';
   }
   /* WHOLE NAMES (walk 10-14 #6): the row gives the names line its whole first line (app.css / pipglass.css), and this
@@ -4945,8 +5028,8 @@ const App = (() => {
         if (more.textContent !== '+' + n) more.textContent = '+' + n;
       } else if (more) more.remove();
     };
-    show(full, extra);
-    if (typeof getComputedStyle === 'function' && getComputedStyle(names).whiteSpace !== 'nowrap') return;
+    const nowrap = typeof getComputedStyle !== 'function' || getComputedStyle(names).whiteSpace === 'nowrap';
+    show(full, extra); if (!nowrap) return;
     if (parts.length > 1 && names.scrollWidth > names.clientWidth + 1) show(parts[0], extra + parts.length - 1);
   }
   function fitRailAgentLines() {
@@ -6466,11 +6549,14 @@ const App = (() => {
       const candidateHtml = candidates.map(row => {
         const when = row && row.updatedAt ? new Date(row.updatedAt).toLocaleString() : 'time unavailable';
         const size = row && row.bytes ? Math.max(1, Math.ceil(row.bytes / 1024)) + ' KB' : 'size unavailable';
+        // the preview that tells two stations apart (fix plan 0.15.5 §1.5): its crew (when a roster was readable) and its id
+        const crew = row && Number.isInteger(row.crewCount) ? 'crew ' + row.crewCount + ' · ' : '';
+        const sid = row && row.stationId ? 'id ' + String(row.stationId).slice(0, 24) + ' · ' : '';
         const on = !!(row && row.id === selected);
         return '<button class="lineage-candidate' + (on ? ' on' : '') + '" data-candidate-id="' + U.esc(row && row.id || '') + '" aria-pressed="' + (on ? 'true' : 'false') + '"' + (row && row.recoverable ? '' : ' disabled') + '>' +
           '<b>' + U.esc(row && row.stationName || 'Prior station') + '</b>' +
           '<span>' + U.esc(row && row.displayRoot || 'local StarNet storage') + '</span>' +
-          '<small>' + U.esc(row && row.recoverable ? when + ' · ' + size : row && row.reason || 'unreadable save') + '</small></button>';
+          '<small>' + U.esc(row && row.recoverable ? crew + sid + when + ' · ' + size : row && row.reason || 'unreadable save') + '</small></button>';
       }).join('');
       box.innerHTML = evidenceHtml + (candidateHtml ? '<div class="lineage-candidates" aria-label="Recoverable stations">' + candidateHtml + '</div>' : '');
     }
@@ -6481,7 +6567,8 @@ const App = (() => {
       if (!recover) return;
       recover.hidden = validCandidates.length === 0;
       recover.disabled = !selected;
-      recover.textContent = validCandidates.length === 1 ? '⟳ RECOVER AUTOMATICALLY' : '⟳ RECOVER SELECTED STATION';
+      // an explicit-only candidate (an MSIX package copy) is never the automatic one: the Commander picks it, and the label says so
+      recover.textContent = validCandidates.length === 1 && recovery.automaticCandidateId ? '⟳ RECOVER AUTOMATICALLY' : '⟳ RECOVER SELECTED STATION';
     };
     if (box) Array.from(box.querySelectorAll('.lineage-candidate')).forEach(btn => {
       btn.onclick = () => {
@@ -6634,9 +6721,22 @@ const App = (() => {
   }
 
   /* ---------- boot ---------- */
+  // STARTUP IS WATCHED (gh#203): each step of init() names itself to BootGuard, which shows the step a startup that is
+  // stuck or failed stopped at (and tells the desktop shell's startup.log). An id for the log, words for the screen.
+  function bootStep(id, text) {
+    try { if (typeof BootGuard !== 'undefined' && BootGuard && BootGuard.step) BootGuard.step(id, text); } catch (_) {}
+  }
   async function init() {
     pageRecoveredByHost = takeRecoveryMarker();   // #181: read (and strip) the host's recovery mark before anything else
+    // LAUNCH OVERLAP (11-30): the desktop window opens while its engine still boots; the scripts load meanwhile.
+    // Nothing below asks the station anything before it answers promptly (a cold engine takes ~22 s, under STALL_MS).
+    if (typeof window !== 'undefined' && window.__STARNET_ENGINE_READY__) {
+      bootStep('engine', 'waiting for the local engine to start');
+      await window.__STARNET_ENGINE_READY__;
+    }
+    bootStep('keys', 'reading your provider connections');
     if (Harness.init) await Harness.init();   // desktop: load the keychain "configured?" flag first
+    bootStep('interface', 'setting up the station’s windows');
     if (typeof StationUI !== 'undefined') StationUI.init();   // applies saved theme/CRT settings, wires the bottom bar
     if (typeof Updates !== 'undefined' && typeof StationUI !== 'undefined') Updates.init({ notify: StationUI.notify, rerender: key => StationUI.invalidate(key, null, { fresh: true }) });   // the Update Center repaints next frame, its controls showing the new state
 
@@ -6730,15 +6830,15 @@ const App = (() => {
     // the gate returns without ever touching the stored doc.
     // THIS WINDOW'S CRASH JOURNAL first (cloudsave openJournal, save-latch-kill): the local save read below is this window's
     // own — a dead window's it continues, never another live tab's — and every other dead window's unsent work is merged in
+    bootStep('journal', 'opening this window’s save journal');
     try { if (typeof CloudSave !== 'undefined' && CloudSave.openJournal) await CloudSave.openJournal(); } catch (_) {}
+    bootStep('save', 'reading your saved station');
     const localStatus = Save.loadStatus ? Save.loadStatus() : { status: (Save.load() ? 'ok' : 'none'), version: 0 };
     if (localStatus.status === 'future') { showFutureSaveGate(localStatus.version); return; }
 
-    // durable restore: adopt whichever of {localStorage cache, sidecar mirror} is NEWER. This is what brings
-    // the agent back after a browser-cache wipe (local gone, the sidecar still holds it) and refreshes the
-    // cache to match. Best-effort: an unreachable sidecar just falls back to the local cache.
     if (typeof CloudSave !== 'undefined') CloudSave.installUnloadFlush();
-    const saved = (typeof CloudSave !== 'undefined') ? await CloudSave.reconcile(Save.load()) : Save.load();
+    const localDoc = localStatus.doc !== undefined ? localStatus.doc : Save.load();
+    const saved = (typeof CloudSave !== 'undefined') ? await CloudSave.reconcile(localDoc) : localDoc;
     // FORWARD-VERSION GATE (P0.3), step 2 — a durable REMOTE from a newer build. reconcile() refuses to adopt it
     // into the cache and hands back a future-save sentinel instead of a resumable doc. Same hard stop: gate, return,
     // nothing persists.
@@ -6796,22 +6896,27 @@ const App = (() => {
       // and if that is slow/blocked, awaiting it here strands boot on the connect screen forever (the seeded DEV
       // shoot regression). The catalog is cosmetic for resume (dropdown/pricing/context gauge), so fire it in the
       // BACKGROUND and enter the station immediately — pricing fills in a beat later, the floor never waits.
+      bootStep('readiness', 'waiting for the station to confirm your AI provider');
       const canResume = await savedCanResume({ onPending: bootVeilLine });   // waits out a verdict the station is still working out (11-17)
       if (canResume) {
         if (Harness.getProv && Harness.getProv() !== 'codex' && Harness.listModels) { Promise.resolve(Harness.listModels()).catch(() => {}); }
+        bootStep('station', 'opening the station');
         resumeInto(saved); return;
       }
       // saved station, but the credentials are gone (cache/origin wipe). RESUME-mode recovery screen: a banner,
       // the model pre-filled, identity locked read-only — the agent is preserved, only the brain re-connects.
       // Here the model dropdown DOES want the catalog, but bound the wait so a hung network can't strand the
       // recovery screen either — a timeout just yields an empty dropdown the Commander can still type a slug into.
+      bootStep('models', 'loading the model list');
       if (Harness.getProv && Harness.getProv() !== 'codex' && Harness.listModels) await Harness.listModels();
       // the station's first answer after a silent boot can land READY while the catalog loads: then it resumes, never RESUME
-      if (Harness.configured && Harness.configured()) { resumeInto(saved); return; }
+      if (Harness.configured && Harness.configured()) { bootStep('station', 'opening the station'); resumeInto(saved); return; }
+      bootStep('resume', 'opening the RESUME screen');
       resumingSaved = saved;
       show('screen-connect'); initConnect(saved.agent.name, true, saved.agent);
       return;
     }
+    bootStep('first-run', 'opening the first-run screens');
     // A definitive empty active save is not automatically a first run. If the host proves prior-install
     // lineage elsewhere, hold in read-only Recovery Mode. This check is immediately before showSplash(), so
     // every onboarding path is structurally dominated by it.
@@ -6825,7 +6930,17 @@ const App = (() => {
     // FIRST RUN (no save) — the key-art boot splash, then PRESS ANY KEY → CREATE YOUR OVERSEER.
     showSplash();
   }
-  init();
+  /* STARTUP IS WATCHED (gh#203). init() was called bare: a step that threw, or waited on something that never answered,
+     left the boot screen on "establishing local uplink" for good, with nothing on screen and nothing in startup.log after
+     the page-boot line (sent before startup runs). BootGuard now watches it: a throw shows the startup card at once with the
+     error's type, file and line; a step that outlives every wait startup allows shows it naming that step (and takes it away
+     if the step finishes after all); the desktop shell logs how startup ended. A page whose BootGuard did not load (its own
+     banner cannot say so) still logs a startup that throws. */
+  {
+    const started = init();
+    if (typeof BootGuard !== 'undefined' && BootGuard && BootGuard.watchStartup) BootGuard.watchStartup(started);
+    else started.catch(e => { try { console.error('[startup] the station did not start', e); } catch (_) {} });
+  }
 
   // crewCount: the live crew size (hero + summoned minds) — read by the quest log's station arc.
   // agentName/heroId (G1b): the station-quest generator names the acting agent from the LIVE roster
@@ -6833,6 +6948,7 @@ const App = (() => {
   // currentAgent/agents/applyConfig (slash-plan): the slash-command suite reads/writes the live roster
   // and per-agent config (/agents, /model, /personality, …).
   return { show, refreshUsage, persist, pushRoster, refreshRail: renderRail, sessionDisplayName, openWorkstream, waitingSessionOf, launchRecipe, summonAgent, summonForRequest, crewCount: () => agents.size,
+    resumeReask,   // gh#203: a key the terminal saved (stationcommands provider.key) re-paints the RESUME banner from the station's answer
     tierModelFor,   // org P22 fix: the bay's MODEL helper names a SETTINGS tier pin instead of promising a copy
     leanTierModelFor,   // W3.4: the summon card names the tier model a lean summon preselects (null while the switch is off)
     // a team.spawn clone ('sub-<id>', never on the roster) is a HELPER: its raw id was the name on its approval card and NEEDS
@@ -6845,8 +6961,8 @@ const App = (() => {
     currentAgent: () => agent,
     agents: () => liveAgents().map(serializeAgentLite),
     selectAgent: selectAgent,   // COMMS top-bar agent selector: switch to (or mint) a workstream bound to agentId
-    // PER-AGENT THREADS: the CREW roster narrows the SESSIONS rail to one agent (same id again / null = all)
-    filterRailByAgent: setRailAgentFilter,
+    // PER-AGENT THREADS: the CREW roster narrows the SESSIONS rail to one agent (same id again / null = all); CREW ORDER: the rows' drag reorders it
+    filterRailByAgent: setRailAgentFilter, reorderCrew,
     showNeedsYou: showNeedsYou,   // station.show 'needs-you' (app/places.js)
     // NEEDS YOU lives in the SESSIONS view only: needsyou.js reads this before it shows its block (a build landing, a STEP-IN,
     // a dismiss from NOTIFICATIONS re-render it from any view, and must never un-hide it above PROJECTS)

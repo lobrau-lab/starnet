@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod boot_report;
+mod start_report;
 mod credentials;
 mod desktop_assets;
 mod erase_all;
@@ -54,12 +55,13 @@ use tauri::{
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use credentials::{
-    channel_keychain_entry, credits_keychain_entry, delete_credential_honest, is_known_channel,
-    keychain_entry, keychain_entry_for, keychain_pool_entry_for, known_provider,
-    migrate_channel_tokens_from_plaintext, migrate_credits_token_from_plaintext,
-    normalize_provider, read_channel_token, read_credits_token, read_key, read_key_for,
-    read_key_pool_for, read_telegram_bot_tokens, restore_credential, rollback_error,
-    KEYCHAIN_PROVIDERS, SIDECAR_CHANNEL_TOKEN_ENVS, SIDECAR_PROVIDER_KEY_ENVS,
+    channel_keychain_entry, clear_provider_cache, credits_keychain_entry, delete_credential_honest,
+    invalidate_provider_cache, is_known_channel, keychain_entry, keychain_entry_for,
+    keychain_pool_entry_for, known_provider, migrate_channel_tokens_from_plaintext,
+    migrate_credits_token_from_plaintext, normalize_provider, read_channel_token,
+    read_credits_token, read_key, read_key_for, read_key_pool_for, read_telegram_bot_tokens,
+    restore_credential, rollback_error, KEYCHAIN_PROVIDERS, SIDECAR_CHANNEL_TOKEN_ENVS,
+    SIDECAR_PROVIDER_KEY_ENVS,
 };
 use lifecycle_preferences::{
     load as load_lifecycle_preferences, save_verified as save_lifecycle_preferences,
@@ -1430,68 +1432,49 @@ fn purge_stale_webview_cache_on_build_change(
     current_version: &str,
     startup_log: &Option<PathBuf>,
 ) {
-    let current_build = webview_build_identity(current_version);
     let marker_path = last_run_version_marker(app);
-    let last = marker_path
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok());
+    let last = marker_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
     let last_trimmed = last.as_ref().map(|s| s.trim());
+    let stat_now = desktop_assets::exe_stat_fingerprint();
+    if desktop_assets::warm_exe_meta_matches(marker_path.as_ref(), current_version, stat_now.as_deref(), last_trimmed) {
+        return;
+    }
 
+    let current_build = webview_build_identity(current_version);
     if !should_purge_webview_cache(last_trimmed, &current_build) {
+        desktop_assets::write_warm_exe_meta(marker_path.as_ref(), current_version, stat_now.as_deref(), &current_build);
         return;
     }
 
     log_startup(
         startup_log,
-        format!(
-            "webview-cache-purge: packaged-build change {:?} -> {} — purging stale caches (preserving Local Storage/IndexedDB/cookies)",
-            last_trimmed, current_build
-        ),
+        format!("webview-cache-purge: packaged-build change {:?} -> {} — purging stale caches (preserving Local Storage/IndexedDB/cookies)", last_trimmed, current_build),
     );
 
     #[cfg(windows)]
-    {
-        match webview2_user_data_dir(identifier) {
-            Some(user_data_dir) => {
-                let removed = purge_webview2_caches(&user_data_dir, startup_log);
-                log_startup(
-                    startup_log,
-                    format!(
-                        "webview-cache-purge: done ({} of {} cache dir(s) removed) under {}",
-                        removed.len(),
-                        WEBVIEW2_STALE_CACHE_DIRS.len(),
-                        user_data_dir.join("Default").display()
-                    ),
-                );
-            }
-            None => log_startup(
+    match webview2_user_data_dir(identifier) {
+        Some(user_data_dir) => {
+            let removed = purge_webview2_caches(&user_data_dir, startup_log);
+            log_startup(
                 startup_log,
-                "webview-cache-purge: could not resolve EBWebView user-data dir — skipped",
-            ),
+                format!("webview-cache-purge: done ({} of {} cache dir(s) removed) under {}", removed.len(), WEBVIEW2_STALE_CACHE_DIRS.len(), user_data_dir.join("Default").display()),
+            );
         }
+        None => log_startup(startup_log, "webview-cache-purge: could not resolve EBWebView user-data dir — skipped"),
     }
     #[cfg(not(windows))]
     {
-        // WebKit (macOS/Linux) caches live elsewhere; no purge wired yet. Marker still
-        // advances so the decision path is exercised cross-platform.
         let _ = identifier;
-        log_startup(
-            startup_log,
-            "webview-cache-purge: non-Windows platform — no cache purge wired yet",
-        );
+        log_startup(startup_log, "webview-cache-purge: non-Windows platform — no cache purge wired yet");
     }
 
     // Record the new marker LAST, so a crash mid-purge re-triggers a purge next boot rather
     // than leaving stale caches behind a satisfied marker.
     if let Some(path) = marker_path {
         if let Err(e) = std::fs::write(&path, &current_build) {
-            log_startup(
-                startup_log,
-                format!(
-                    "webview-cache-purge: failed to write marker {} ({e})",
-                    path.display()
-                ),
-            );
+            log_startup(startup_log, format!("webview-cache-purge: failed to write marker {} ({e})", path.display()));
+        } else {
+            desktop_assets::write_warm_exe_meta(Some(&path), current_version, stat_now.as_deref(), &current_build);
         }
     }
 }
@@ -2504,6 +2487,12 @@ fn spawn_sidecar_with_retry(app: &AppHandle, state: &AppState) -> bool {
         if listening {
             return true;
         }
+        // The window is up while the engine boots: a quit during the boot stops the child it waits on. That is
+        // not a failed start; the quit owns the exit (no Retry/Cancel box after the user closed StarNet).
+        if state.shutting_down.load(Ordering::SeqCst) {
+            log_startup(&state.startup_log, "startup: StarNet is quitting; the engine start stands down");
+            return false;
+        }
         // No native Retry/Cancel dialog exists off Windows, so nobody pressed Cancel: treating the stub's
         // `false` as one aborted setup and panicked the app on any slow or failed first spawn. Keep the
         // pre-dialog behaviour there — open the window and let the guardian keep retrying.
@@ -2527,6 +2516,36 @@ fn spawn_sidecar_with_retry(app: &AppHandle, state: &AppState) -> bool {
             "startup: user chose Retry — respawning sidecar",
         );
     }
+}
+
+/// The first engine start, run beside the window instead of before it. Cancel on the Retry/Cancel box stops the
+/// child and exits: a setup Err would panic in Tauri (release builds abort, 0xC0000409), so the exit is ours. A
+/// terminal start that is cancelled exits EXIT_START_CANCELLED: `starnet` waits on this process, and a 0 reads as a
+/// hand-off to a StarNet already starting (review 0.14.1, F5). A quit while the engine boots owns its own exit.
+fn start_engine_beside_window(app: AppHandle, launched_for_terminal: bool) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        if !spawn_sidecar_with_retry(&app, &state) {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            state.shutting_down.store(true, Ordering::SeqCst);
+            state.kill_sidecar();
+            log_startup(&state.startup_log, "startup: cancelled by user; exiting cleanly");
+            if launched_for_terminal {
+                std::process::exit(terminal_session::EXIT_START_CANCELLED);
+            }
+            std::process::exit(0);
+        }
+        if state.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        // Respawn the sidecar if it crashes while the window is open (see spawn_guardian); started only now, so a
+        // guardian never races this first start into a second child.
+        spawn_guardian(app.clone());
+        // Keep the tray tooltip/status honest against live sidecar truth.
+        spawn_tray_updater(app.clone());
+    });
 }
 
 // ---- watchdog: respawn a crashed sidecar so the open window keeps working ----
@@ -3374,6 +3393,12 @@ fn join_terminal_session(app: &AppHandle, pid: u32) {
 }
 
 /// The init script every main-window document runs first.
+/// LAUNCH OVERLAP (2026-11-30): the window opens while the engine still boots (start_engine_beside_window).
+/// `__STARNET_ENGINE_READY__` settles when the engine answers /api/health PROMPTLY (within 1 s; any status, `no-cors`,
+/// so a CORS rule can never read as "down"), or 8 s after its first answer. A just-listening engine is busy for seconds
+/// under load (measured 11-30: a 4.6 s health answer), and the page's boot save read has a 2.5 s budget: asking it then
+/// showed the SAVE-UNKNOWN gate. Until it settles every fetch bound for the engine waits instead of failing, and an
+/// abort still rejects it at once. Afterwards the shim is the old pass-through: a later restart fails as before.
 fn webview_init_script(port: u16, api_token: &str) -> String {
     // The frontend is served LOCALLY (bundled via frontendDist), NOT from the sidecar's
     // http origin — Tauri denies IPC (the keychain commands) to remote origins. This shim
@@ -3383,7 +3408,7 @@ fn webview_init_script(port: u16, api_token: &str) -> String {
     // a page that ever loads in this window (a dropped link, a stray navigation) never receives
     // it. The on_navigation guard in build_main_window is the primary control; this is the second layer.
     let init = format!(
-        "if(location.protocol==='tauri:'||location.hostname==='tauri.localhost'){{window.__STARNET_API__='http://127.0.0.1:{port}';window.__STARNET_API_TOKEN__='{api_token}';var _sf=window.fetch;window.fetch=function(u,o){{if(typeof u==='string'&&u.indexOf('/api/')===0)u=window.__STARNET_API__+u;return _sf(u,o)}};}}"
+        "if(location.protocol==='tauri:'||location.hostname==='tauri.localhost'){{window.__STARNET_API__='http://127.0.0.1:{port}';window.__STARNET_API_TOKEN__='{api_token}';var _sf=window.fetch,_api=window.__STARNET_API__,_up=false,_first=0;var _later=function(){{return new Promise(function(r){{setTimeout(r,100)}})}};var _probe=function(){{var s=Date.now();return _sf(_api+'/api/health',{{mode:'no-cors',cache:'no-store'}}).then(function(){{var n=Date.now();if(!_first)_first=n;if(n-s<=1000||n-_first>=8000){{_up=true;return}}return _later().then(_probe)}},function(){{return _later().then(_probe)}})}};var _ready=_probe();window.__STARNET_ENGINE_READY__=_ready;var _toEngine=function(u){{try{{var s=typeof u==='string'?u:(u&&u.url)||String(u);return s===_api||s.indexOf(_api+'/')===0}}catch(e){{return false}}}};window.fetch=function(u,o){{if(typeof u==='string'&&u.indexOf('/api/')===0)u=_api+u;if(_up||!_toEngine(u))return _sf(u,o);var g=o&&o.signal;return new Promise(function(res,rej){{if(g&&g.aborted){{rej(g.reason);return}}var ab=function(){{rej(g.reason)}};if(g)g.addEventListener('abort',ab,{{once:true}});_ready.then(function(){{if(g)g.removeEventListener('abort',ab);if(g&&g.aborted)return;res(_sf(u,o))}})}})}};}}"
     );
     // Windows runs WITHOUT native decorations (see the window builder below): this flag
     // tells the frontend (app/titlebar.js) to render its own themed titlebar with
@@ -3961,56 +3986,36 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
 /// reasons. Stops when the app is shutting down. A poll failure renders the idle/unknown state, never a stale
 /// "still working" claim.
 fn spawn_tray_updater(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        // Poll FIRST, sleep after (review m2): the menu is built with a non-committal "checking…" line, and an
-        // immediate first poll replaces it with real state before a user can plausibly open the tray — the tray
-        // must never assert a stale claim.
-        if let Some(state) = app.try_state::<AppState>() {
-            if state.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            let close_to_tray = lifecycle_preferences_snapshot(state.inner()).close_to_tray;
-            let probe =
-                probe_lifecycle_armed(state.port, &state.api_token, Duration::from_millis(1500));
-            let (tooltip, status_text) = match probe {
-                LifecycleProbe::Armed(l) if l.armed => {
-                    let summary = if l.reasons.is_empty() {
-                        "running in the background".to_string()
-                    } else {
-                        l.reasons.join(", ")
-                    };
-                    (
-                        format!("StarNet — {summary}"),
-                        format!("Background: {summary}"),
-                    )
+    std::thread::spawn(move || {
+        let (mut last_tooltip, mut last_status): (Option<String>, Option<String>) = (None, None);
+        loop {
+            let mut active = false;
+            if let Some(state) = app.try_state::<AppState>() {
+                if state.shutting_down.load(Ordering::SeqCst) { break; }
+                let close_to_tray = lifecycle_preferences_snapshot(state.inner()).close_to_tray;
+                let probe = probe_lifecycle_armed(state.port, &state.api_token, Duration::from_millis(1500));
+                let (tooltip, status_text) = match probe {
+                    LifecycleProbe::Armed(l) if l.armed => {
+                        active = true;
+                        let summary = if l.reasons.is_empty() { "running in the background".to_string() } else { l.reasons.join(", ") };
+                        (format!("StarNet — {summary}"), format!("Background: {summary}"))
+                    }
+                    LifecycleProbe::Armed(_) if close_to_tray => ("StarNet — idle in tray".to_string(), "Background: idle — close keeps StarNet running".to_string()),
+                    LifecycleProbe::NotRunning if close_to_tray => ("StarNet — engine offline (kept in tray)".to_string(), "Background: engine offline — close keeps StarNet running".to_string()),
+                    LifecycleProbe::Armed(_) | LifecycleProbe::NotRunning => ("StarNet — idle (closing quits)".to_string(), "Background: idle — closing quits".to_string()),
+                    LifecycleProbe::Ambiguous => ("StarNet — status unavailable (close keeps it running)".to_string(), "Background: status unavailable — close keeps it running".to_string()),
+                };
+                if last_tooltip.as_deref() != Some(tooltip.as_str()) {
+                    if let Some(tray) = app.tray_by_id("starnet-tray") { let _ = tray.set_tooltip(Some(tooltip.as_str())); }
+                    last_tooltip = Some(tooltip);
                 }
-                LifecycleProbe::Armed(_) if close_to_tray => (
-                    "StarNet — idle in tray".to_string(),
-                    "Background: idle — close keeps StarNet running".to_string(),
-                ),
-                LifecycleProbe::NotRunning if close_to_tray => (
-                    "StarNet — engine offline (kept in tray)".to_string(),
-                    "Background: engine offline — close keeps StarNet running".to_string(),
-                ),
-                LifecycleProbe::Armed(_) | LifecycleProbe::NotRunning => (
-                    // Nothing armed (or no engine at all): closing quits — the same rule the close path applies.
-                    "StarNet — idle (closing quits)".to_string(),
-                    "Background: idle — closing quits".to_string(),
-                ),
-                LifecycleProbe::Ambiguous => (
-                    // Alive but the poll failed — honest "unknown", mirroring the close path's fail-open.
-                    "StarNet — status unavailable (close keeps it running)".to_string(),
-                    "Background: status unavailable — close keeps it running".to_string(),
-                ),
-            };
-            if let Some(tray) = app.tray_by_id("starnet-tray") {
-                let _ = tray.set_tooltip(Some(tooltip.as_str()));
+                if last_status.as_deref() != Some(status_text.as_str()) {
+                    if let Some(handles) = app.try_state::<TrayHandles>() { let _ = handles.status.set_text(status_text.as_str()); }
+                    last_status = Some(status_text);
+                }
             }
-            if let Some(handles) = app.try_state::<TrayHandles>() {
-                let _ = handles.status.set_text(status_text.as_str());
-            }
+            std::thread::sleep(Duration::from_secs(if active { 4 } else { 10 }));
         }
-        std::thread::sleep(Duration::from_secs(4));
     });
 }
 
@@ -4023,22 +4028,68 @@ fn harness_store_key(key: String, state: State<AppState>) -> Result<(), String> 
     let entry = keychain_entry().map_err(|e| e.to_string())?;
     let previous = entry.get_password().ok().filter(|v| !v.trim().is_empty());
     let trimmed = key.trim();
+    // Release prep 12-07: the page falls back to this older OpenRouter command when harness_store_provider_key
+    // rejects, including when that command REFUSES a key for its characters. Without the same guard here the
+    // fallback stored exactly the key the guard exists to block.
+    if let Some(why) = key_char_refusal(trimmed) {
+        return Err(why);
+    }
     if trimmed.is_empty() {
         delete_credential_honest(&entry)?;
     } else {
         entry.set_password(trimmed).map_err(|e| e.to_string())?;
     }
+    invalidate_provider_cache("openrouter");
     if let Err(e) = push_key(&state, trimmed) {
         let mut failures = Vec::new();
         if let Err(restore) = restore_credential(&entry, previous.as_deref()) {
             failures.push(format!("keychain restore failed: {restore}"));
         }
+        invalidate_provider_cache("openrouter");
         if let Err(restore) = push_key(&state, previous.as_deref().unwrap_or("")) {
             failures.push(format!("sidecar restore failed: {restore}"));
         }
         return Err(rollback_error(e, failures));
     }
     Ok(())
+}
+
+/// wake-key-guard (macOS 0.15.3): a key with a character above U+00FF (a typographic ’ — “ a document or chat app swapped in)
+/// can never ride an HTTP header; the sidecar's undici threw "Cannot convert argument to a ByteString". Refused before the
+/// keychain is touched, naming the character and its 1-based position, in the words the page and the sidecar use
+/// (harness.js / engine-credential.js keyCharProblem). Never stripped or replaced: a changed character is a different key.
+fn key_char_refusal(key: &str) -> Option<String> {
+    key.chars().enumerate().find(|(_, c)| (*c as u32) > 0xFF).map(|(i, c)| {
+        format!(
+            "This key contains {c} (U+{:04X}) at position {} — re-copy it from your provider (a document or chat app may have changed a character).",
+            c as u32,
+            i + 1
+        )
+    })
+}
+
+#[cfg(test)]
+mod key_char_refusal_tests {
+    use super::key_char_refusal;
+
+    #[test]
+    fn a_character_no_header_can_carry_is_named_with_its_position() {
+        assert_eq!(
+            key_char_refusal("sk-ant-x\u{2014}y").as_deref(),
+            Some("This key contains \u{2014} (U+2014) at position 9 — re-copy it from your provider (a document or chat app may have changed a character).")
+        );
+        assert!(key_char_refusal("ab\u{1F600}c")
+            .unwrap()
+            .contains("(U+1F600) at position 3 "));
+        for ok in [
+            "sk-ant-api03-AbC_d-123",
+            "sk-or-v1-0123456789abcdef",
+            "caf\u{e9}\u{ff}",
+            "",
+        ] {
+            assert_eq!(key_char_refusal(ok), None, "{ok}");
+        }
+    }
 }
 
 /// Store/clear the key for one provider and optionally update its runtime base URL.
@@ -4065,6 +4116,9 @@ fn harness_store_provider_key(
                 .to_string(),
         );
     }
+    if let Some(why) = key_trimmed.as_deref().and_then(key_char_refusal) {
+        return Err(why);
+    }
     let mut rollback: Option<(keyring::Entry, Option<String>)> = None;
     if let Some(ref key_value) = key_trimmed {
         // codex + the device-OAuth providers (grok/kimi) authenticate by OAuth token (sidecar-owned), not a
@@ -4084,6 +4138,7 @@ fn harness_store_provider_key(
             } else {
                 entry.set_password(key_value).map_err(|e| e.to_string())?;
             }
+            invalidate_provider_cache(provider_id);
             rollback = Some((entry, previous));
         }
     }
@@ -4099,6 +4154,7 @@ fn harness_store_provider_key(
             if let Err(restore) = restore_credential(&entry, previous.as_deref()) {
                 failures.push(format!("keychain restore failed: {restore}"));
             }
+            invalidate_provider_cache(provider_id);
             if let Err(restore) = push_provider_config(
                 &state,
                 provider_id,
@@ -4130,6 +4186,9 @@ fn harness_store_provider_key_pool(
     let mut cleaned: Vec<String> = Vec::new();
     for key in keys {
         let trimmed = key.trim().to_string();
+        if let Some(why) = key_char_refusal(&trimmed) {
+            return Err(format!("A spare key: {why}"));
+        }
         if !trimmed.is_empty() && !cleaned.contains(&trimmed) {
             cleaned.push(trimmed);
         }
@@ -4146,11 +4205,13 @@ fn harness_store_provider_key_pool(
         let encoded = serde_json::to_string(&cleaned).map_err(|e| e.to_string())?;
         entry.set_password(&encoded).map_err(|e| e.to_string())?;
     }
+    invalidate_provider_cache(provider_id);
     if let Err(e) = push_provider_key_pool(&state, provider_id, &cleaned) {
         let mut failures = Vec::new();
         if let Err(restore) = restore_credential(&entry, previous_raw.as_deref()) {
             failures.push(format!("keychain restore failed: {restore}"));
         }
+        invalidate_provider_cache(provider_id);
         if let Err(restore) = push_provider_key_pool(&state, provider_id, &previous) {
             failures.push(format!("sidecar restore failed: {restore}"));
         }
@@ -4170,16 +4231,24 @@ fn harness_has_provider_key(provider: String) -> bool {
     read_key_for(normalize_provider(&provider)).is_some()
 }
 
+/// Each keychain provider's "configured?" flag and spare-key count — never a value. 26 keychain reads, so they run on a
+/// blocking worker, never the main thread (gh#203): as a synchronous command this ran ON the main thread, so a keychain
+/// that does not answer (locked, or waiting on an access prompt) held the window's event loop with it, and the page
+/// awaited it at startup. The page no longer waits for it either (harness.js readAlternateCounts).
 #[tauri::command]
-fn harness_provider_key_status() -> Vec<ProviderKeyStatus> {
-    KEYCHAIN_PROVIDERS
-        .iter()
-        .map(|provider| ProviderKeyStatus {
-            provider: provider.to_string(),
-            configured: read_key_for(provider).is_some(),
-            alternate_count: read_key_pool_for(provider).len(),
-        })
-        .collect()
+async fn harness_provider_key_status() -> Result<Vec<ProviderKeyStatus>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        KEYCHAIN_PROVIDERS
+            .iter()
+            .map(|provider| ProviderKeyStatus {
+                provider: provider.to_string(),
+                configured: read_key_for(provider).is_some(),
+                alternate_count: read_key_pool_for(provider).len(),
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("the keychain read could not finish ({e})"))
 }
 
 /// Remove the BYOK key from the keychain and clear it on the running sidecar.
@@ -4529,11 +4598,14 @@ async fn starnet_reveal_path(
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut command = Command::new("explorer.exe");
         if is_dir {
             command.arg(&artifact);
         } else {
-            command.arg(format!("/select,{}", artifact.display()));
+            // Raw, not `.arg`: std would wrap a path with spaces as one quoted token
+            // (`"/select,C:\a b\x.md"`), which Explorer does not read as the /select switch.
+            command.raw_arg(explorer_select_arg(&artifact));
         }
         command
             .spawn()
@@ -4566,6 +4638,14 @@ async fn starnet_reveal_path(
         .map_err(|e| format!("Failed to reveal artifact: {e}"))?;
 
     Ok(())
+}
+
+/// Explorer's select switch for one file: `/select,"<path>"`, quoting only the path so a
+/// path with spaces still parses as the switch. Passed with `raw_arg`. A Windows path
+/// cannot contain `"`, so the quotes cannot be closed early by the path itself.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 
 /// THE DESK PROOF (GHSA-2hpj-9wm7-rvg5 #1). The sidecar refuses an AUTHORITY change (FULL BYPASS on, a FULL ACCESS or
@@ -4620,8 +4700,30 @@ fn desk_confirm_words_ok(id: &str, title: &str, summary: &str, verb: &str) -> Re
 
 #[cfg(test)]
 mod artifact_open_tests {
-    use super::{resolve_artifact_path, safe_native_artifact_extension, strip_verbatim};
+    use super::{
+        explorer_select_arg, resolve_artifact_path, safe_native_artifact_extension, strip_verbatim,
+    };
     use std::path::Path;
+
+    #[test]
+    fn explorer_select_arg_quotes_only_the_path() {
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\My Files\r.md")),
+            r#"/select,"C:\My Files\r.md""#
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\work\report.md")),
+            r#"/select,"C:\work\report.md""#
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\Users\Zoë\Dokumente\Bericht ü.md")),
+            r#"/select,"C:\Users\Zoë\Dokumente\Bericht ü.md""#
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\R&D\a & b.md")),
+            r#"/select,"C:\R&D\a & b.md""#
+        );
+    }
 
     fn temp_root() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -5522,6 +5624,7 @@ fn starnet_erase_everything(
         &legacy,
         &extra,
     );
+    st.sidecar_log.release_handle();
     let report = erase_all::remove_all(&targets);
 
     // Every credential this shell can have created, under the ai.skynet.harness keychain service.
@@ -5540,6 +5643,7 @@ fn starnet_erase_everything(
             Err(error) => keychain_failed.push(format!("{account}: {error}")),
         }
     }
+    clear_provider_cache();
 
     let autostart_disabled = {
         use tauri_plugin_autostart::ManagerExt;
@@ -5614,6 +5718,19 @@ fn starnet_boot_report(report: serde_json::Value, state: State<AppState>) {
     if let Some(line) = boot_report::accept(&report, &boot_report::BUDGET) {
         log_startup(&state.inner().startup_log, line);
     }
+}
+
+/// How the page's startup ended (gh#203: bootguard.js watching app.js's startup): passed, a step stuck past the page's
+/// bound, or a throw. start_report.rs sanitizes it (step and screen ids, durations, error type names, station paths and
+/// lines only) and this writes its one `page-start:` line to startup.log, within boot_report's per-process budget.
+/// `async`, off the main thread: a startup that is stuck may be stuck behind a main thread that is busy, and this line is
+/// how that becomes visible. Diagnostic only: it answers nothing and refuses nothing.
+#[tauri::command]
+async fn starnet_start_report(report: serde_json::Value, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(line) = start_report::accept(&report, &boot_report::BUDGET) {
+        log_startup(&state.inner().startup_log, line);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -5767,6 +5884,7 @@ fn main() {
             starnet_lifecycle_status,
             starnet_sidecar_status,
             starnet_boot_report,
+            starnet_start_report,
             starnet_restart_sidecar,
             starnet_start_fresh,
             starnet_erase_everything,
@@ -5880,28 +5998,15 @@ fn main() {
             for line in install_manifest::startup_presence(&state.install, INSTALL_MANIFEST, cfg!(debug_assertions)) {
                 log_startup(&state.startup_log, line);
             }
-            // Bring the sidecar up before starting background supervision. Cancel drops
-            // the owned state and child, before a guardian or hidden window can be created.
-            // A setup Err becomes a panic in Tauri, and release builds use panic = "abort" — a user
-            // pressing Cancel used to "crash" with 0xC0000409. Stop the child ourselves and exit cleanly.
-            // A terminal start that is cancelled exits EXIT_START_CANCELLED instead: `starnet` waits on this process,
-            // and a 0 reads as a hand-off to a StarNet already starting (review 0.14.1, F5).
-            if !spawn_sidecar_with_retry(app.handle(), &state) {
-                state.shutting_down.store(true, Ordering::SeqCst);
-                state.kill_sidecar();
-                log_startup(&state.startup_log, "startup: cancelled by user; exiting cleanly");
-                drop(state);
-                if launched_for_terminal {
-                    std::process::exit(terminal_session::EXIT_START_CANCELLED);
-                }
-                std::process::exit(0);
-            }
             app.manage(state);
             app.manage(PendingUpdate(Mutex::new(None)));
             app.manage(hud_mode::HudState::default());
 
-            // Respawn the sidecar if it crashes while the window is open (see spawn_guardian).
-            spawn_guardian(app.handle().clone());
+            // LAUNCH OVERLAP (2026-11-30): the engine boots on its own thread while this one builds the window, so
+            // the page's 284 scripts load during the engine's boot instead of after it (a launch used to be engine
+            // ~2.3 s warm / 22 s cold, THEN the window, THEN the page). The page holds every engine call until the
+            // engine answers (webview_init_script). The guardian and the tray poller start once it is up.
+            start_engine_beside_window(app.handle().clone(), launched_for_terminal);
             // `starnet` sessions that asked to join while setup was still starting are tracked now, like the one that
             // started this StarNet (review 0.14.1, F6)
             let watch_terminals = {
@@ -5978,13 +6083,13 @@ fn main() {
                 }
                 tray_builder.build(app)?;
                 app.manage(TrayHandles { status: status_item });
-                // Keep the tray tooltip/status honest against live sidecar truth.
-                spawn_tray_updater(app.handle().clone());
+                // The tray poller (spawn_tray_updater) starts once the engine is up (start_engine_beside_window):
+                // until then the menu keeps its non-committal "checking…" line.
             }
 
             // Purge stale WebView2 compiled/GPU caches when the packaged build changed, BEFORE the
             // webview window is created — otherwise V8 can run old bytecode against new data
-            // (see docs/UPDATE_STATE_SAFETY_AUDIT_2026-07-06.md P0.1). Fails soft; never blocks boot.
+            // (see docs/archive/2026-07/UPDATE_STATE_SAFETY_AUDIT_2026-07-06.md P0.1). Fails soft; never blocks boot.
             {
                 let handle = app.handle();
                 let identifier = handle.config().identifier.clone();

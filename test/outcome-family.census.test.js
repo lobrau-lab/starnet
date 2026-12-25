@@ -459,14 +459,14 @@ const REPORTED = {
     ["' but ' + res.reason + '. '", NR('why the sandbox profile is unavailable')],
     ["requested: res.requested, reason: res.reason", NR('why the sandbox profile is unavailable')]
   ],
-  'sidecar/failreview.js': [
-    ["(r.reason ? (' (' + String(r.reason)", NR("a recovery attempt's classifier reason")]
-  ],
+  'sidecar/authorize.js': [["reason: capRes.reason", NR('capability gate refusal')], ["reason: layers.standingWork.reason", NR('standing-work gate refusal')], ["reason: (authRes && authRes.reason)", NR('run authority refusal')], ["reason: layers.pathFloor.reason", NR('path hardline floor refusal')], ["reason: (consentRes && consentRes.reason)", NR('consent denial')]],
+  'sidecar/failreview.js': [["(r.reason ? (' (' + String(r.reason)", NR("a recovery attempt's classifier reason")]],
   'sidecar/group-sessions.js': [["sample: text(fields.sample, 2400), reason: text(fields.reason, 600),", NR("a participant's Task Brief question's suggested-answer reason")]],
   'sidecar/checkpoint-store.js': [
     ["restore point skipped: the folder could not be checked for links", NR("a restore point skipped because its folder could not be scanned for links")],
     ["reason: 'link_check_failed', detail:", NR("a rewind refused because the destination could not be scanned for links; a restore result")]
   ],
+  'sidecar/routes/workshop-deliverables.js': [["'The library changed after preview. Preview cleanup again.', reason: out.reason", NR("the library cleanup's refusal")]],
   'sidecar/index.js': [
     ["if (!r.ok) return respondFail(res, r.reason === 'gone' ? 404 : 409", NR("a desk confirmation refused (deskproof.js approve: gone / words-differ / forbidden), not a run's end (GHSA-2hpj #1)")],
     ["out.reason === 'link_in_path'", NR("a rewind refused for a link on its destination: the restore endpoint's answer")],
@@ -477,7 +477,6 @@ const REPORTED = {
     ["streamId: r.streamId, reason: r.reason, internal: !!r.internal", "nightshiftRecentRuns: the context pack and the readiness count read titles and streams only, never the reason (no outcome is claimed)"],
     ["canInterrupt: !!w.canInterrupt, reason: w.reason || '',", "/api/overseer workers: the worker record's reason, outcome-aware since review 4.3 (orchestration.js workerReason: the background starts; team.resume since review 5.1; FOLD below), beside its outcome-aware status"],
     ["reason: r.reason, usd: r.usd || 0, spendUnknown: !!r.spendUnknown", "the routine history route: each row carries its outcome / failureCode three lines below (the RUN HISTORY line reads RunOutcome.ofRow)"],
-    ["'The library changed after preview. Preview cleanup again.', reason: out.reason", NR("the library cleanup's refusal")],
     ["reason: pd.reason || 'held by the skill guard'", NR("the skill guard's hold")],
     ["'- ' + w.name + ' -- ' + w.reason", NR("the skill guard's hold")],
     ["held: false, fired: false, reason: r.reason, feedbackMemory", NR('a verdict review\'s refusal ("nothing held for this run")')],
@@ -4189,7 +4188,9 @@ const RAISED = { agentId: 'agent', runId: 'r-raised', reason: 'done', outcome: '
       const ended = (outcome, extra) => Object.assign({ type: 'run.ended', agentId: 'forge', error: 'the provider\'s safety system blocked this request', outcome, tone: RunOutcome.look(outcome).tone }, extra);
       const toasts = { refused: toastOf(ended('refused')), failed: toastOf(ended('failed')), stopped: toastOf(ended('stopped')), out_of_budget: toastOf(ended('out_of_budget')),
         olderRefused: toastOf({ type: 'run.ended', agentId: 'forge', error: 'blocked', outcome: 'refused' }), oldest: toastOf({ type: 'run.ended', agentId: 'forge', error: 'boom' }) };
-      const hostSends = /tone: RunOutcome\.look\(oc\)\.tone \}/.test(sidecarRead8('sidecar/remote/host.js')) && /outcome: oc\.outcome, tone: RunOutcome\.look\(oc\)\.tone/.test(sidecarRead8('sidecar/remote/host.js'));
+      // (#205) the phone's run.ended is made in ONE place for a phone run and a desk run it watches: sidecar/remote/run-frames.js endFrame
+      const hostSends = /tone: RunOutcome\.look\(oc\)\.tone \}/.test(sidecarRead8('sidecar/remote/run-frames.js')) && /outcome: oc\.outcome, tone: RunOutcome\.look\(oc\)\.tone/.test(sidecarRead8('sidecar/remote/run-frames.js'))
+        && /broadcast\(frames\.endFrame\(/.test(sidecarRead8('sidecar/remote/host.js'));
       const offLook = Object.keys(cls).filter(k => k !== 'endOnly' && cls[k] !== RunOutcome.look(k).tone);
       A.ok(!!endLook && done.length === Object.keys(END).length && !offLook.length && cls.endOnly === 'warn' && /^Failed/.test(said.failed.word) && /^Did not finish · hit a spending limit/.test(said.out_of_budget.word)
         && !/^Did not finish/.test(said.failed.word) && toasts.refused === 'warn' && toasts.failed === 'bad' && toasts.stopped === 'plain' && toasts.out_of_budget === 'warn'

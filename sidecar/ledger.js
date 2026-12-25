@@ -14,6 +14,7 @@
                                   // how = 'entered' (default: the Commander typed the charge) | 'limit' (counted at its per-run
                                   // limit) | 'recorded' (at the charge a damaged line still records) | 'assumed' (at the assumption)
      unknownItems() -> item[],    // those receipts as the open unknown items, each with the figure it is counted at (below)
+                                  // and, given opts.floorOf, an interrupted run's measured floor (THE MEASURED FLOOR, below)
      markUnsettled(runId) -> boolean, // move an ended, unpriced dispatch receipt into the same recovery path without writing
      pendingRuns() -> int,        // runs this process dispatched whose spend is not booked yet
      all() -> entry[],            count() -> int,               runCount() -> int,   // rows minus aux rows
@@ -57,12 +58,29 @@
        interrupted  a run that stopped before it booked: the per-run limit it started with ('limit'; its last call can run
                     past it). With none it has NO bound, and only such an item can still refuse a limit that covers it.
        evaluation   a skill evaluation run whose call came back unpriced or cut off: the same rule (its receipt names its limit).
-     countAs is the one-click figure SPENDING LIMITS offers for EVERY item (COUNT AS): its bound, or the assumption for an item
+     countAs is the one-click figure USAGE offers for EVERY item (COUNT AS): its bound, or the assumption for an item
      with none. Counted in memory only: nothing is written until the Commander settles it, and a counted item is never $0. */
   const UNKNOWN_CHARGE_USD = 2;
   const EVALUATION_RUN_PREFIX = 'skill-eval-';   // skill-evaluation-runner.js names every evaluation run in this namespace
   // how a settlement booked its figure (settleUnsettled); an older build reads anything but 'limit' as 'entered'
-  const ATTESTED_AS = ['entered', 'limit', 'recorded', 'assumed'];
+  // 'measured' (spend floor, 2026-11-30): at the MEASURED FLOOR of an interrupted run (below), a figure the charge is at least
+  const ATTESTED_AS = ['entered', 'limit', 'recorded', 'assumed', 'measured'];
+  /* THE MEASURED FLOOR (spend floor, 2026-11-30; Apple Silicon 0.15.4: the sidecar was lost mid-run and spend read missing).
+     An interrupted run's finished model calls each left a priced usage receipt (usage-receipts.js) before the process died,
+     so its charge is AT LEAST their sum. The host measures it (opts.floorOf(runId) -> { usd, calls, unpricedCalls,
+     unpricedModels, planCalls } | null: it owns the receipt file) and each interrupted or evaluation item carries it as
+     `floor` ({ usd, source: 'measured', ... }), offered for settlement and shown as "at least". It is NEVER the item's bound,
+     never its countAs and never settled: what every limit counts the item at, and the strict unknown-spend rule, are exactly
+     what they were without it. Keyed by the run's own id: a continuation is another run with its own calls. */
+  function measuredFloor(m) {
+    if (!m || typeof m !== 'object' || !(typeof m.usd === 'number' && isFinite(m.usd) && m.usd >= 0)) return null;
+    const count = v => (typeof v === 'number' && isFinite(v) && v > 0) ? Math.floor(v) : 0;
+    const out = { usd: m.usd, source: 'measured', calls: count(m.calls), unpricedCalls: count(m.unpricedCalls) };
+    if (count(m.planCalls)) out.planCalls = count(m.planCalls);
+    const models = Array.isArray(m.unpricedModels) ? m.unpricedModels.map(v => modelName(v)).filter(v => v !== UNKNOWN_MODEL) : [];
+    if (out.unpricedCalls && models.length) out.unpricedModels = Array.from(new Set(models)).slice(0, 5);
+    return (out.calls || out.unpricedCalls || out.planCalls) ? out : null;
+  }
   function attestedAsOf(v) { return ATTESTED_AS.indexOf(v) >= 0 ? v : 'entered'; }
   function positiveUsd(v) { return typeof v === 'number' && isFinite(v) && v > 0; }
   function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : 0; }
@@ -203,7 +221,7 @@
     }
 
     /* The ONE way an interrupted run's unknown spend becomes known: the Commander states what the provider charged, or
-       books one of the figures SPENDING LIMITS offers in one click (COUNT AS: its limit, the charge its line records, or the
+       books one of the figures USAGE offers in one click (COUNT AS: its limit, the charge its line records, or the
        assumption), and the row says which (attestedAs). Never automatic. A receipt found unsettled at boot or explicitly marked
        after an unpriced dispatch qualifies; live pending runs still book themselves. The row keeps dispatch time and is
        journaled-then-appended like any strict record; the receipt is removed once the row is durable. */
@@ -229,7 +247,7 @@
        (insights.js honors it) while /api/budget's spentToday + lifetime and the budget governor's day and
        global pools counted the full figure — and that phantom spend then BLOCKED a later real BYOK run with
        reason 'budget' and a CAP HIT note naming money nobody spent. The contract was already written down
-       in docs/STARNET_REF_REPLACEMENT_LOOPS.md: exclude unmetered rows from metered USD aggregates while
+       in docs/archive/2026-07/STARNET_REF_REPLACEMENT_LOOPS.md: exclude unmetered rows from metered USD aggregates while
        still counting runs and tokens. count()/all() are deliberately untouched — the run HAPPENED. A row that names its
        payer (billingClass) is read by that payer's POLICY row; makeEntry keeps its unmetered flag in step with it. */
     function metered(r) { return (r && knownClass(r.billingClass)) ? BillingClass.POLICY[r.billingClass].ledgerMetered : !(r && r.unmetered); }
@@ -253,6 +271,11 @@
           ? (positiveUsd(r.recordedUsd) ? { usd: r.recordedUsd, source: 'recorded' } : { usd: assumption(), source: 'assumed' })
           : (positiveUsd(r.runCapUsd) ? { usd: r.runCapUsd, source: 'limit' } : null);
         const item = { runId: str(r.runId), kind, bound, countAs: bound ? Object.assign({}, bound) : { usd: assumption(), source: 'assumed' } };
+        if (kind !== 'damaged' && typeof opts.floorOf === 'function') {
+          let m = null;
+          try { m = measuredFloor(opts.floorOf(str(r.runId))); } catch (_) { m = null; }   // no measurement is no floor, never a refusal
+          if (m) item.floor = m;
+        }
         if (num(r.ts) > 0) item.ts = num(r.ts);
         if (str(r.agentId)) item.agentId = str(r.agentId);
         return item;
@@ -289,6 +312,28 @@
       usdSince(ts) { ts = num(ts); return sum(r => num(r.ts) >= ts); },
       usdForDay(now) { const n = num(now) || clock.now(); return sum(r => num(r.ts) > n - dayMs); },
       usdForRun(runId) { runId = str(runId); return sum(r => r.runId === runId); },
+      /* USAGE (SETTINGS, 2026-12-07): what happened on each day since `ts`, for the usage calendar. dayKeyOf(ts) names the day
+         (the caller owns the clock and the time zone: this unit stays pure). Per day: usd by the same metered rule every cap
+         reads (an unmetered or subscription row adds no dollars), runs by the runCount rule (a housekeeping aux row is spend
+         beside a run, never a run), tokens from every row (the work happened whoever paid). Days with no row are absent:
+         the reader draws them empty. Oldest first. */
+      byDay(ts, dayKeyOf) {
+        ts = num(ts);
+        const out = new Map();
+        if (typeof dayKeyOf !== 'function') return [];
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i];
+          if (!r || num(r.ts) < ts || !num(r.ts)) continue;
+          const day = str(dayKeyOf(num(r.ts)));
+          if (!day) continue;
+          let d = out.get(day);
+          if (!d) out.set(day, d = { day, usd: 0, runs: 0, tokens: 0 });
+          if (metered(r)) d.usd += num(r.usd);
+          if (!r.aux) d.runs++;
+          d.tokens += num(r.tokens);
+        }
+        return [...out.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+      },
       usdForAgent(agentId) { agentId = str(agentId); return sum(r => r.agentId === agentId); },
       // provider-REPORTED totals, subscription runs included — never feed these to a cap.
       reportedUsd() { return sumAll(null); },

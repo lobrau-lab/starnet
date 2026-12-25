@@ -656,10 +656,27 @@ const Harness = (() => {
     // Boot hand-over stays asynchronous; refresh when the station actually has the browser/desktop pair.
     if (!DESKTOP) { syncEngineKeysOnBoot().then(refreshProviderReadiness); return; }
     pushDesktopEndpoints().then(refreshProviderReadiness);
-    try {
-      const status = await invoke('harness_provider_key_status');
-      if (Array.isArray(status)) status.forEach(s => { _alternateCountByProvider[normalizeProviderId(s.provider)] = Math.max(0, Number(s.alternateCount) || 0); });
-    } catch (_) {}
+    readAlternateCounts();   // never awaited (gh#203): see readAlternateCounts
+  }
+  /* THE SPARE-KEY COUNTS ARE READ BESIDE STARTUP, NEVER IN ITS WAY (gh#203). init() awaited this one call with no limit:
+     26 OS keychain reads (a "configured?" flag and the spare keys per provider). A keychain that does not answer — locked,
+     or waiting on an access prompt — held the page on "establishing local uplink" for good, and as a synchronous command it
+     held the window's main thread too. Only keyPoolSize reads these counts (the AI & MODELS card's ↻ SPARE KEYS), so startup
+     no longer waits for them; the shell reads them on a worker (main.rs harness_provider_key_status), an open settings
+     window repaints when they land, and a count a spare-key save set after the ask began is never overwritten by it. */
+  let alternateWrites = 0;
+  const alternateWrittenAt = Object.create(null);   // provider -> the alternateWrites number of the save that set its count
+  function readAlternateCounts() {
+    const askedAt = alternateWrites;
+    return Promise.resolve().then(() => invoke('harness_provider_key_status')).then(status => {
+      if (!Array.isArray(status)) return;
+      status.forEach(s => {
+        const p = normalizeProviderId(s && s.provider);
+        if ((alternateWrittenAt[p] || 0) > askedAt) return;   // a spare-key save since the ask knows better
+        _alternateCountByProvider[p] = Math.max(0, Number(s && s.alternateCount) || 0);
+      });
+      stationUI('invalidate', ['settings']);
+    }, () => {});   // unread counts stay as they were (0 at boot): the card's spare-keys line is the only reader
   }
   async function refreshCreditsConfigured() {
     creditsEpoch++;
@@ -753,6 +770,7 @@ const Harness = (() => {
     if (DESKTOP) {
       return invoke('harness_store_provider_key_pool', { provider: p, keys: cleaned })
         .then(async count => {
+          alternateWrittenAt[p] = ++alternateWrites;   // a boot read of the counts still out must not undo this one
           _alternateCountByProvider[p] = Math.max(0, Number(count) || 0);
           readinessCache.invalidate(p);
           await refreshProviderReadiness();
@@ -936,6 +954,21 @@ const Harness = (() => {
   // #62: no provider key contains whitespace — a key pasted out of a narrow SSH terminal can carry a line wrap (or a
   // zero-width char from a web page) in its MIDDLE, which .trim() never removed. Strip them all (the sidecar does too).
   const cleanKey = k => String(k == null ? '' : k).replace(/[\s\u200b-\u200d\u2060\ufeff]+/g, '');
+  /* wake-key-guard (macOS 0.15.3): a key with a character above U+00FF (a typographic \u2019 \u2014 \u201c a document or chat app swapped
+     in) can never ride an HTTP header \u2014 undici threw "Cannot convert argument to a ByteString\u2026" and WAKE showed it raw. Named
+     with its 1-based position in the cleaned key BEFORE any call, never stripped or replaced. The station says the same words
+     (sidecar/engine-credential.js keyCharProblem \u2014 keep the two in step). '' = nothing to refuse. PURE (test-locked). */
+  function keyCharProblem(key) {
+    const chars = Array.from(cleanKey(key));
+    for (let i = 0; i < chars.length; i++) {
+      const cp = chars[i].codePointAt(0);
+      if (cp > 0xff) {
+        return 'This key contains ' + chars[i] + ' (U+' + cp.toString(16).toUpperCase().padStart(4, '0') + ') at position ' + (i + 1)
+          + ' \u2014 re-copy it from your provider (a document or chat app may have changed a character).';
+      }
+    }
+    return '';
+  }
   /* #62: WHY a key check failed, in words. The sidecar's /api/providers/validate answers 200 with { error } for a
      provider verdict, but the route itself can be refused before it runs (403 forbidden origin/host/token, 423 frozen)
      with a non-JSON body — which used to fold into "the provider did not verify this key" while the provider was
@@ -977,6 +1010,9 @@ const Harness = (() => {
   async function validateAndSetKeyPool(keys, provider) {
     const p = normalizeProviderId(provider || getProv());
     const cleaned = Array.from(new Set((Array.isArray(keys) ? keys : []).map(cleanKey).filter(Boolean))).slice(0, 8);
+    for (const candidate of cleaned) {
+      if (keyCharProblem(candidate)) throw new Error('A spare key: ' + keyCharProblem(candidate) + ' Your previous spare keys are unchanged.');
+    }
     for (const candidate of cleaned) {
       const { r, j, text, code } = await postKeyCheck('/api/providers/validate', { provider: p, key: candidate, baseUrl: getBaseUrl(p) || '', model: p === getProv() ? getModel() : '' });
       if (!r.ok || !j.credentialVerified) throw new Error((r.ok && !j.error ? 'a spare key was rejected' : keyCheckFailure(r.status, j, text, code)) + ' — your previous spare keys are unchanged');
@@ -1028,7 +1064,6 @@ const Harness = (() => {
   };
   function defaultReasoningEffortForProvider(provider) {
     const p = normalizeProviderId(provider);
-    if (p === 'codex') return 'low';
     if (p === 'kimi') return 'none';   // mirrors the sidecar registry profile (kimi-for-coding has no reasoning dial)
     if (p === 'ollama') return 'none';
     return 'medium';
@@ -1046,7 +1081,13 @@ const Harness = (() => {
     };
     return map[key] || 'medium';
   }
-  const getReasoningEffort = provider => normalizeReasoningEffort(readScoped(LS.effort, provider) || defaultReasoningEffortForProvider(provider));
+  // The default comes from the SAME provider whose slot is read: named, that one; not named, the current one. A bare call
+  // used to read the current provider's slot but OpenRouter's default, so an empty Codex slot showed MEDIUM on the dock
+  // while every run went out at Codex's own default (low in 0.15.5; 12-05 user report), and Kimi/Ollama read MEDIUM over OFF.
+  const getReasoningEffort = provider => {
+    const p = provider || getProv();
+    return normalizeReasoningEffort(readScoped(LS.effort, p) || defaultReasoningEffortForProvider(p));
+  };
   const setReasoningEffort = (e, provider) => writeScoped(LS.effort, provider || getProv(), normalizeReasoningEffort(e));
   // an EMPTY slot: the run goes out at the provider default (getReasoningEffort's fallback). COMMS's focus calls it for an
   // agent with no effort of its own, so the slot never keeps the effort of the agent focused before it.
@@ -1185,11 +1226,11 @@ const Harness = (() => {
   // never hang a caller. Bound every catalog fetch with an AbortController timeout so listModels() always
   // settles — a timeout reads as "catalog unavailable" (empty list), exactly like an offline sidecar.
   const MODEL_CATALOG_TIMEOUT_MS = 6000;
-  async function fetchModelCatalog(url, field) {
+  async function fetchModelCatalog(url, field, init) {
     let ctl = null, t = null;
     try { ctl = new AbortController(); t = setTimeout(() => { try { ctl.abort(); } catch (_) {} }, MODEL_CATALOG_TIMEOUT_MS); } catch (_) {}
     try {
-      const r = await fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined });
+      const r = await fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined, ...(init || {}) });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const j = await r.json();
       if (j && j.error) throw new Error(j.error);
@@ -1202,14 +1243,21 @@ const Harness = (() => {
     } finally { if (t) clearTimeout(t); }
   }
 
-  /* public model catalog (no key required) — populates the connect dropdown */
-  async function listModels(provider) {
+  /* public model catalog (no key required) — populates the connect dropdown.
+     GH #208: a CUSTOM endpoint may require its key for /models too (Hermes Agent's API server does). opts.key = a key the
+     setup screen holds but has not saved yet: it rides a POST body to the station for this one list (never a URL, never
+     stored), so the endpoint's own models list before WAKE. No key: the station's saved key, as before. */
+  async function listModels(provider, opts) {
     try {
       let list;
       const p = normalizeProviderId(provider || getProv());
       try {
+        const typed = p === 'custom' && opts && opts.key ? cleanKey(opts.key) : '';
         const q = (p === 'custom' && getBaseUrl(p)) ? ('?baseUrl=' + encodeURIComponent(getBaseUrl(p))) : '';
-        list = await fetchModelCatalog('/api/models/' + encodeURIComponent(p) + q, 'models');
+        list = typed
+          ? await fetchModelCatalog('/api/models/' + encodeURIComponent(p), 'models',
+            { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: getBaseUrl(p) || '', key: typed }) })
+          : await fetchModelCatalog('/api/models/' + encodeURIComponent(p) + q, 'models');
       } catch (_) {
         if (p === 'openrouter') list = await fetchModelCatalog(OR + '/models', 'data');
         else list = [];
@@ -1270,6 +1318,9 @@ const Harness = (() => {
     const candidate = cleanKey(key);
     if (!candidate) return setKey('', p);
     const hadKey = hasStoredCredential(p);   // a first-time WAKE has no previous key to keep — never claim one
+    // a key no header can carry is named here, before the station or the provider is asked (wake-key-guard)
+    const badChar = keyCharProblem(candidate);
+    if (badChar) throw new Error(badChar + (hadKey ? ' Your previous key is unchanged.' : ' Nothing was saved.'));
     const checkModel = String(model || '').trim() || (p === getProv() ? getModel() : '');
     const { r, j, text, code } = await postKeyCheck('/api/providers/validate', { provider: p, key: candidate, baseUrl: getBaseUrl(p) || '', model: checkModel });
     if (!r.ok || !j.credentialVerified) {
@@ -1940,6 +1991,16 @@ const Harness = (() => {
       return Array.isArray(j.proposals) ? j.proposals : [];
     } catch (e) { return []; }
   }
+  async function memoryApplied(runId, agentId) {
+    try {
+      if (!runId) return [];
+      const q = '?agent=' + encodeURIComponent(agentId || 'agent') + '&run=' + encodeURIComponent(runId);
+      const r = await fetch('/api/memory/proposals' + q, { cache: 'no-store' });
+      if (!r.ok) return [];
+      const j = await r.json();
+      return Array.isArray(j.applied) ? j.applied : [];
+    } catch (e) { return []; }
+  }
   // GROWTH Tier 1: after a salient run a STUDY pass may propose DOSSIER belief updates (goals/pain/style/… ADD or
   // RETIRE). Fetch the pending candidates WITH text for the study turn-in card. Consent is applied locally to the
   // dossier (Keep→DossierStore.upsert / Discard→StudyStore denylist), so there is no server verdict call. [] on failure.
@@ -2385,11 +2446,11 @@ const Harness = (() => {
     // stationcommands.js station.desk_confirm): the same confirmation a click on that setting gets
     confirmAtDesk: c => deskConfirm.confirmAtDesk(c),
     getSelectionRevision, getKey, setKey, setKeyPool, validateAndSetKeyPool, keyPoolSize, storeChannelToken, getModel, setModel, getProv, setProv, getBaseUrl, setBaseUrl, getReasoningEffort, setReasoningEffort, clearLegacyReasoningOff, clearReasoningEffort, normalizeReasoningEffort, init, configured, readiness, refreshProviderReadiness, crewDefaults, cliEffort, refreshCreditsConfigured, creditsEpoch: () => creditsEpoch, hasStoredCredential, setDesktopConfigured,
-    listModels, probeProvider, validateAndSetKey, priceOf, turnIdentityCaps, compactAtOf, contextLimitOf, runWindowOf, contextState, contextRevision: () => contextRev, chat, cancel, haltAll, consent, consentAck, consentArgs, consentAnswer, summonAck, notebook,
+    listModels, probeProvider, validateAndSetKey, keyCharProblem, priceOf, turnIdentityCaps, compactAtOf, contextLimitOf, runWindowOf, contextState, contextRevision: () => contextRev, chat, cancel, haltAll, consent, consentAck, consentArgs, consentAnswer, summonAck, notebook,
     runStreamState: () => runStream.state(),   // the page's ONE run stream: { open, id, runs, unsupported, heldBack }
     streamPost,   // a run a button starts (Run now / Retry / an app refresh / a workshop build), on the page's ONE run stream
     runRecoveries, prepareAutomaticRecovery, resolveRunRecovery, prepareReviewedRecovery,
-    memoryProposals, memoryTurnin, memoryVeto, memoryReset, memoryRecords, memoryDeclined, memoryRestore, memoryPending, memoryPin, memoryEdit, memoryForget,
+    memoryProposals, memoryApplied, memoryTurnin, memoryVeto, memoryReset, memoryRecords, memoryDeclined, memoryRestore, memoryPending, memoryPin, memoryEdit, memoryForget,
     studyProposals, studyPending,
     threadProposals, threadTurnin,
     agentSkills, agentSkillsRead, agentSkillManage, agentSkillAllow,
